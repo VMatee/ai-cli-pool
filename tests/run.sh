@@ -17,9 +17,11 @@ export PROGRAM; PROGRAM=$(readlink -f "${PROGRAM:-$(command -v "$tool")}")
 
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/ai-cli-pool-tests"
 python="$cache/venv/bin/python"
-if ! "$python" -c 'import pyte, zstandard' 2>/dev/null; then
-  mkdir -p "$cache"; python3 -m venv "$cache/venv" && "$python" -m pip install -q --disable-pip-version-check pyte zstandard || exit 1
-fi
+mkdir -p "$cache"
+( flock 9                  # both tools start at the same moment: only one of them installs it
+  "$python" -c 'import pyte, zstandard' 2>/dev/null && exit
+  python3 -m venv "$cache/venv" && "$python" -m pip install -q --disable-pip-version-check pyte zstandard
+) 9> "$cache/lock" || exit 1
 
 export WORK TLS; WORK=$(mktemp -d); TLS="$WORK/tls"; mkdir "$TLS" "$WORK/out"
 trap 'rm -rf "$WORK"' EXIT

@@ -106,12 +106,41 @@ repository. You don't have to do anything.
 - If GitHub can't be reached, the installed version starts and tells you so.
 - If you changed the program files yourself, the update is not installed and it tells you so.
 
-## For maintainers
+## Improve the tools (for maintainers)
 
-Everything pushed to `main` reaches every user at their next start and runs without asking them.
-So, before every push:
+Both tools are in **one folder**: your clone of this repository, for example `~/Desktop/ai-cli-pool`.
+Change things only there.
 
-1. Run the tests. They use no quota and don't touch your accounts.
+| In this folder | What it is |
+|---|---|
+| `claudefullpool/` | the program for Claude Code, its [guide](claudefullpool/README.md) and its quick tests |
+| `codexfullpool/` | the program for Codex and its [guide](codexfullpool/README.md) |
+| `tests/` | the tests of both with the real Claude Code and the real Codex |
+| `install.sh`, `update.sh` | the installer and the automatic update of both |
+
+The commands on your PC run from another copy, `~/.local/share/ai-cli-pool`. Never change files there:
+it updates itself from GitHub. So a half-finished change here can't break the windows you work in.
+
+**How to do it**
+
+1. Open the folder and start one of the tools:
+   ```bash
+   cd ~/Desktop/ai-cli-pool
+   git pull
+   claudefullpool
+   ```
+2. Say what you want, for example: *Read README.md first. Then improve … in both tools, run all tests and push.*
+3. Run the tests. They use no quota and don't touch your accounts.
    - `claudefullpool/tests/run-tests.sh` (half a minute): `claudefullpool`, the updates and the installer.
    - `tests/run.sh` (about a minute): both tools with the real Claude Code and the real Codex.
-2. Never commit logins, `accounts.conf`, `pool.conf` or `state/`.
+4. Commit and `git push`. Every PC gets the new version at its next start.
+
+**Rules**
+
+- Everything pushed to `main` reaches every user at their next start and runs without asking them. Push
+  only when all tests pass, and never with `--force`.
+- Both tools have the same commands and use the same words. A new feature belongs in both.
+- Everything goes on by itself. Only `manual` asks.
+- Only subscription logins: never an API key, never paid extra usage.
+- This repository is public. Never commit logins, `accounts.conf`, `pool.conf`, `state/` or anything private.
+- The title of a commit is shown to every user at the update, so write it for them.
