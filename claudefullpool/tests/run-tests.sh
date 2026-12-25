@@ -168,6 +168,13 @@ printf '{"error":"rate_limit","session_id":"s","error_details":"limit reached, r
   | CLAUDE_CONFIG_DIR="$A2" "$POOL/hooks/stop-failure.sh"
 got=$(cut -d' ' -f1 "$STATE/limited/acct2"); want=$(( $(date +%s) + 8100 ))
 check "'resets in 2h 15m' is understood" test "$got" -ge $((want - 5)) -a "$got" -le $((want + 5))
+reset_world; usage acct2 30                    # the weekly quota is used up, but the numbers do not say so yet
+for days in 3 -2; do                          # -2: the message has no year, so a day that is over means next year
+  day=$(LC_ALL=C date -d "$days days" "+%b %-d"); year=$(date -d "$days days" +%Y); [ "$days" -gt 0 ] || year=$((year + 1))
+  printf '{"error":"rate_limit","session_id":"s","last_assistant_message":"You have hit your weekly limit · resets %s, 11pm (Asia/Bangkok)"}' "$day" \
+    | CLAUDE_CONFIG_DIR="$A2" "$POOL/hooks/stop-failure.sh"
+  eq "a weekly limit: the date in the message counts ($days days)" "$(cut -d' ' -f1 "$STATE/limited/acct2")" "$(LC_ALL=C date -d "$day $year 11pm" +%s)"
+done
 reset_world; r5=$(( $(date +%s) + 25 )); usage acct1 100 25
 printf '{"error":"rate_limit","session_id":"s","last_assistant_message":"You have hit your limit · resets %s"}' "$(LC_ALL=C date -d "@$r5" +%-I:%M%P)" | "$POOL/hooks/stop-failure.sh"
 eq "a reset within this minute is not taken for tomorrow; the exact second counts" "$(cut -d' ' -f1 "$STATE/limited/acct1")" "$r5"

@@ -382,14 +382,23 @@ cut_off() {               # conversation last-status -> was Claude still working
 }
 
 # ---------- when does a limit end? ----------
-parse_reset_text() {      # "…resets 6:40pm…", "…resets in 2h 5m…" or "…|1764412800" -> epoch
-  local txt="$1" e t h m
+parse_reset_text() {      # "…resets 6:40pm…", "…resets Dec 3, 11pm…", "…resets in 2h 5m…" or "…|1764412800" -> epoch
+  local txt="$1" e t h m d y
   e=$(grep -oE '\|[0-9]{10}\b' <<<"$txt" | head -n1 | tr -d '|')
   if [ -n "$e" ]; then printf '%s\n' "$e"; return 0; fi
   t=$(grep -oiE 'resets in ([0-9]+ ?h[a-z]*)? ?([0-9]+ ?m[a-z]*)?' <<<"$txt" | head -n1)
   if [ -n "$t" ]; then
     h=$(grep -oiE '[0-9]+ ?h' <<<"$t" | tr -dc '0-9'); m=$(grep -oiE '[0-9]+ ?m' <<<"$t" | tr -dc '0-9')
     if [ -n "$h$m" ]; then printf '%s\n' $((EPOCHSECONDS + ${h:-0} * 3600 + ${m:-0} * 60)); return 0; fi
+  fi
+  t=$(grep -oiE 'resets( at| on)? [a-z]{3,9} [0-9]{1,2},?( at)? [0-9]{1,2}(:[0-9]{2})? ?[ap]m' <<<"$txt" | head -n1)
+  if [ -n "$t" ]; then                          # a weekly limit: the date is there too, but not the year
+    read -r m d t < <(sed -E 's/^resets( at| on)? //I; s/,//; s/ at / /' <<<"$t")
+    y=$(date +%Y)
+    e=$(LC_ALL=C date -d "$d $m $y $t" +%s 2>/dev/null) || return 0
+    [ "$e" -gt $((EPOCHSECONDS - 120)) ] || e=$(LC_ALL=C date -d "$d $m $((y + 1)) $t" +%s 2>/dev/null)
+    printf '%s\n' "$e"
+    return 0
   fi
   t=$(grep -oiE 'resets( at)? [0-9]{1,2}(:[0-9]{2})? ?([ap]m)?' <<<"$txt" | head -n1 | sed -E 's/^[Rr][Ee][Ss][Ee][Tt][Ss]( [Aa][Tt])? //')
   [ -n "$t" ] || return 0
