@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Stand-in for Claude Code in the offline tests. It records how it was started,
+# fires the same hooks real Claude would, then plays the next action listed in
+# $FAKE_DIR/plan (one line per start):
+#   limit  — a turn fails with a usage limit (StopFailure hook), then waits
+#   limitnow — the same, but the limit resets right away
+#   stop   — the 5-hour use climbs to 96% (status bar), a turn ends normally (Stop hook), then waits
+#   wait   — just waits (for "claudepool switch")
+#   quit   — exits normally
+trap 'kill "$SLEEPER" 2>/dev/null; exit 143' TERM
+# "claude auth logout / login": pretend, using $FAKE_LOGIN_EMAIL as the new login
+if [ "$1" = auth ]; then
+  cfg=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+  if [ -n "$CLAUDE_CONFIG_DIR" ]; then gj="$cfg/.claude.json"; else gj="$HOME/.claude.json"; fi
+  echo "$*" >> "$FAKE_DIR/auth.log"
+  case "$2" in
+    logout) jq 'del(.oauthAccount)' "$gj" > "$gj.t" && mv "$gj.t" "$gj"; rm -f "$cfg/.credentials.json" ;;
+    login)  jq --arg e "${FAKE_LOGIN_EMAIL:-new@example.com}" '.oauthAccount = {emailAddress: $e, hasExtraUsageEnabled: false}' "$gj" > "$gj.t" && mv "$gj.t" "$gj"
+            echo '{"claudeAiOauth":{"accessToken":"t","refreshToken":"r","subscriptionType":"team"}}' > "$cfg/.credentials.json" ;;
+  esac
+  exit 0
+fi
+log="$FAKE_DIR/calls.log"
+n=$(( $(cat "$log" 2>/dev/null | wc -l) + 1 ))
+printf '%s|%s|%s|%s\n' "$n" "${CLAUDE_CONFIG_DIR:-DEFAULT}" "${ANTHROPIC_API_KEY:+HAS_API_KEY}" "$*" >> "$log"
+action=$(sed -n "${n}p" "$FAKE_DIR/plan" 2>/dev/null)
+sid="sess-$n"
+hooks="$CLAUDEPOOL_HOME/hooks"
+
+printf '{"hook_event_name":"SessionStart","session_id":"%s","cwd":"%s","source":"startup"}' "$sid" "$PWD" | "$hooks/session-start.sh"
+
+case "$action" in
+  limit)
+    printf '{"hook_event_name":"StopFailure","error":"rate_limit","session_id":"%s","cwd":"%s","last_assistant_message":"You have hit your limit · resets 11pm"}' "$sid" "$PWD" \
+      | "$hooks/stop-failure.sh" ;;
+  limitnow)
+    printf '{"hook_event_name":"StopFailure","error":"rate_limit","session_id":"%s","cwd":"%s","last_assistant_message":"You have hit your limit · resets in 0h 0m"}' "$sid" "$PWD" \
+      | "$hooks/stop-failure.sh" ;;
+  stop)
+    printf '{"rate_limits":{"five_hour":{"used_percentage":96,"resets_at":%s}}}' $(( $(date +%s) + 3600 )) \
+      | "$hooks/statusline.sh" >/dev/null
+    printf '{"hook_event_name":"Stop","session_id":"%s","cwd":"%s","stop_hook_active":false}' "$sid" "$PWD" \
+      | "$hooks/stop.sh" ;;
+esac
+case "$action" in
+  limit|limitnow|stop|wait) sleep 20 & SLEEPER=$!; wait "$SLEEPER" ;;
+esac
+exit 0

@@ -1,0 +1,28 @@
+# claudepool settings. Each line is   NAME=value   (bash syntax).
+# "claudepool setup" copies this file to pool.conf. Change pool.conf, not pool.conf.example.
+
+# When a turn ENDS and the account has used this much of its 5-hour quota (%),
+# move the conversation to an account with more left — a clean switch between
+# turns instead of being cut off in the middle of one.
+# Set to off to switch only when an account really hits its limit.
+# (Not used by "claudepool fix", which stays on its account until the real limit.)
+SWITCH_AT=95
+
+# 1 = start Claude with --dangerously-skip-permissions (yolo mode, like claudefull).
+YOLO=1
+
+# Seconds shown before an automatic switch (time to press Ctrl+C and stop).
+SWITCH_COUNTDOWN=5
+
+# When every account is limited: check again every this many seconds.
+WAIT_POLL=30
+
+# Conversations live in this folder and every account shares it.
+SHARED_HOME="~/.claude"
+SHARED_DIRS="projects file-history"
+
+# Seconds added to an account's reset time before it is used again, to be safe.
+RESET_MARGIN=60
+
+# Sent to Claude after a usage limit cut a turn off.
+CONTINUE_PROMPT="Your last turn was cut off because the Claude account hit its usage limit. This conversation has now moved to another account. First check where the work stands (git status, the files you were editing, anything that was running), then continue the task from where you stopped. If it was already finished, just say so."

@@ -1,0 +1,21 @@
+# Your own settings and runtime data - these stay on your PC
+claudepool/accounts.conf
+claudepool/pool.conf
+state/
+
+# Credentials and account profiles - NEVER COMMIT
+.claude/
+.claude-account*/
+.codex/
+.codex-account*/
+.codexfullpool/
+.credentials.json
+.claude.json
+auth.json
+*.jsonl
+.env
+.env.*
+
+__pycache__/
+*.bak*
+.DS_Store

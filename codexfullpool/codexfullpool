@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# codexfullpool: gets the latest version from GitHub, then starts the pool (codexfullpool.py).
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+DIR=$(dirname "$SELF")
+PY="$HOME/.local/share/codexfullpool-venv/bin/python"
+
+case "${1:-}" in
+  auto-switch|config|--status|-h|--help) ;;        # these don't start Codex
+  update)
+    "$DIR/../update.sh"; rc=$?
+    [ "$rc" -eq 0 ] && echo "Already the latest version ($(git -C "$DIR" log -1 --format='%h, %cs'))"
+    [ "$rc" -ne 1 ]; exit ;;
+  *)
+    if [ -z "${POOL_UPDATED:-}" ] && [ -z "${POOL_NO_UPDATE:-}" ]; then
+      if [ -x "$DIR/../update.sh" ]; then
+        "$DIR/../update.sh"
+        [ $? -eq 10 ] && POOL_UPDATED=1 exec "$SELF" "$@"
+      else
+        echo "This copy can't update itself. Install it from https://github.com/VMatee/ai-cli-pool" >&2
+      fi
+    fi ;;
+esac
+unset POOL_UPDATED
+
+[ -x "$PY" ] || { echo "codexfullpool is not installed yet. Run: $DIR/install.sh" >&2; exit 1; }
+exec "$PY" "$DIR/codexfullpool.py" "$@"
