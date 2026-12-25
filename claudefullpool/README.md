@@ -38,6 +38,9 @@ At a limit Claude closes and opens again on the next account with the same conve
 Claude then gets a message to check where the work stands and to go on from there. The model, the
 effort and plan mode stay as you chose them.
 
+Claude Code itself asks "This session belongs to another account" before another account goes on with
+a conversation. `claudefullpool` turns this question off, so a switch never waits for you.
+
 If all accounts are used up, you see a countdown to the first reset. Then it goes on by itself.
 To use another account earlier, log it in and type `claudefullpool switch 3` in a second terminal.
 `switch` also works in the middle of an answer: the work goes on by itself.

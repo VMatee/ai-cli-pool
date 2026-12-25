@@ -45,6 +45,9 @@ codexfullpool login 1
 codexfullpool login 2
 ```
 
+At a switch the next account gets the whole conversation, also what was read from your files. So use
+only accounts together that may see the same work.
+
 ## 3. Start
 
 In your project folder, type `claudefullpool` or `codexfullpool`. That's all.

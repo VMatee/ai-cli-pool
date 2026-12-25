@@ -255,15 +255,17 @@ class Claude(PC):
 
     def login(self, n, who=None, new_pc=False):
         who, folder = who or n, self.folder(n)
+        ids = {"accountUuid": f"00000000-0000-4000-8000-00000000000{who}",
+               "organizationUuid": f"00000000-0000-4000-9000-00000000000{who}"}
         folder.mkdir(exist_ok=True, mode=0o700)
         (folder / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
             "accessToken": f"fake-access-{who}", "refreshToken": f"fake-refresh-{who}", "subscriptionType": "max",
             "expiresAt": (int(time.time()) + 28800) * 1000, "scopes": ["user:inference", "user:profile"],
-            "rateLimitTier": "default_claude_max_5x"}}))
+            "rateLimitTier": "default_claude_max_5x", **ids}}))
         config = json.loads(self.config(n).read_text()) if self.config(n).exists() else {}
-        config["oauthAccount"] = {"emailAddress": f"user{who}@example.com", "hasExtraUsageEnabled": False,
-                                  "accountUuid": f"00000000-0000-4000-8000-00000000000{who}",
-                                  "organizationUuid": f"00000000-0000-4000-9000-00000000000{who}"}
+        config["oauthAccount"] = {"emailAddress": f"user{who}@example.com", "hasExtraUsageEnabled": False, **ids}
+        # Anthropic turns this on from its side: Claude Code asks before another account goes on with a conversation
+        config["cachedFeatureFlags"] = config["cachedGrowthBookFeatures"] = {"tengu_serene_hammock": True}
         if not new_pc:
             config["hasCompletedOnboarding"] = True
             config.setdefault("projects", {})[str(self.project)] = {"hasTrustDialogAccepted": True}

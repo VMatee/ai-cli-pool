@@ -374,6 +374,37 @@ def effort(pc):
     pc.check("with that effort", pc.effort() == chosen, pc.effort())
 
 
+@scenario(accounts=3, only="claude")
+def no_question_about_the_other_account(pc):
+    """Claude Code asks "This session belongs to another account". An automatic switch would wait there for hours."""
+    pc.quota(3, used=70)
+    window = pc.open()
+    window.type("first message")
+    window.see("ANSWER-FROM-acct-1")
+    window.wait(1)
+    again = pc.leave(window)
+    conversations = list(pc.home.glob(".claude/projects/*/*.jsonl"))
+    plain = Terminal([str(pc.bin / "claude"), "--resume", conversations[0].stem],
+                     {**pc.env, "CLAUDE_CONFIG_DIR": str(pc.folder(2))}, str(pc.project))
+    pc.windows.append(plain)
+    pc.check("Claude alone does ask (if not, this test shows nothing)", plain.see("belongs to another account", seconds=15))
+    plain.key("esc")
+    plain.ended()
+
+    window = pc.open(*again)
+    for old, new in ((1, 2), (2, 3)):
+        pc.quota(old, used=100)
+        window.type(f"message at the limit of acct{old}")
+        pc.check(f"goes on with acct{new} by itself", window.see(f"ANSWER-FROM-acct-{new}", seconds=15))
+        window.wait(1)
+        before = pc.requests(new)
+        window.type("one more message")
+        pc.check("… and answers the next message too", soon(lambda: pc.requests(new) > before, 10, window))
+        window.wait(1)
+    pc.check("it is still the same conversation, not a copy for each account",
+             list(pc.home.glob(".claude/projects/*/*.jsonl")) == conversations)
+
+
 @scenario(accounts=0)
 def only_account_2(pc):
     pc.login(2)

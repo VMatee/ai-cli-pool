@@ -234,6 +234,7 @@ kept() {                  # mode options… -> the options Claude gets on the ne
   call 2 | cut -d'|' -f4 | sed 's/ --resume .*//'
 }
 eq "yolo mode" "$(kept bypassPermissions)" "--dangerously-skip-permissions --effort low"
+eq "Claude does not ask about the other account" "$(cat "$FAKE_DIR/no-account-question")" 1
 eq "plan mode: Claude must not go on in yolo mode" "$(kept plan)" "--allow-dangerously-skip-permissions --permission-mode plan --effort low"
 eq "… also if yolo mode was an option of the user" "$(kept plan --dangerously-skip-permissions --model sonnet)" "--model sonnet --allow-dangerously-skip-permissions --permission-mode plan --effort low"
 eq "the last choice counts, not the option at the start" "$(kept acceptEdits --permission-mode plan --effort high)" "--permission-mode plan --effort high --allow-dangerously-skip-permissions --permission-mode acceptEdits --effort low"

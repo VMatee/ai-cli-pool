@@ -31,6 +31,7 @@ fi
 log="$FAKE_DIR/calls.log"
 n=$(( $(cat "$log" 2>/dev/null | wc -l) + 1 ))
 printf '%s\n' "${@: -1}" > "$FAKE_DIR/last-argument"
+printf '%s\n' "$CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG" > "$FAKE_DIR/no-account-question"
 printf '%s|%s|%s|%s\n' "$n" "${CLAUDE_CONFIG_DIR:-DEFAULT}" "${ANTHROPIC_API_KEY:+HAS_API_KEY}" "$*" >> "$log"
 read -r action number more < <(sed -n "${n}p" "$FAKE_DIR/plan" 2>/dev/null)
 sid="sess-$n"

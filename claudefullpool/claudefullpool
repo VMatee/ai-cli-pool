@@ -452,6 +452,7 @@ cmd_run() {               # claude-args...
   export CLAUDEFULLPOOL_RUN_ID
   CLAUDEFULLPOOL_RUN_ID="$(date +%Y%m%d-%H%M%S)-$$"
   export CLAUDEFULLPOOL_LAUNCHER_PID=$$
+  export CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 # else Claude asks "This session belongs to another account" at every switch
   export CLAUDEFULLPOOL_MODE="auto"
   [ -z "$FIX_ACCT" ] || CLAUDEFULLPOOL_MODE="fixed"
   [ "$MANUAL" = 0 ] || CLAUDEFULLPOOL_MODE="manual"
