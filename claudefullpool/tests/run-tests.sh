@@ -703,7 +703,7 @@ eq "… and the new version is there" "$(version)" version-8
 fi
 
 # =====================================================================
-if section "The old name: an installed claudepool updates itself to claudefullpool"; then
+if section "The old name: the install line moves an installed claudepool to claudefullpool"; then
 OLD=69dae90               # the version that was published under the old name
 if git -C "$POOL/.." cat-file -e "$OLD" 2>/dev/null; then
   reset_world
@@ -718,22 +718,22 @@ if git -C "$POOL/.." cat-file -e "$OLD" 2>/dev/null; then
   "$CL/claudepool/claudepool" setup > /dev/null 2>&1
   has "before: the old version is installed" "$(jq -r '.hooks.Stop[].hooks[].command' "$A2/settings.json")" "$CL/claudepool/hooks/stop.sh"
   sed -i 's/^SWITCH_AT=.*/SWITCH_AT=77/' "$CL/claudepool/pool.conf"; echo '{"five_hour":{"used":12}}' > "$CL/claudepool/state/usage/acct2.json"
-  (cd "$UP" && git rm -rq . && cp -r "$POOL/../claudepool" "$POOL/../update.sh" "$POOL/../.gitignore" . && mkdir claudefullpool \
+  (cd "$UP" && git rm -rq . && cp -r "$POOL/../codexfullpool" "$POOL/../update.sh" "$POOL/../install.sh" "$POOL/../.gitignore" . && mkdir claudefullpool \
     && cp -r "$POOL/claudefullpool" "$POOL/lib" "$POOL/hooks" "$POOL/pool.conf.example" claudefullpool/ && git add -A && git commit -qm "new name")
-  out=$(cd "$WORK" && timeout 60 claudepool "two words" 2>&1 < /dev/null)
-  has "claudepool updates itself at the next start" "$out" "Updated to the latest version"
-  has "… says that the name is new" "$out" "claudepool is called claudefullpool now"
-  eq "… and starts Claude once, with what you typed" "$(calls)|$(call 1 | grep -o 'two words')" "1|two words"
+  (cd "$WORK" && timeout 60 claudepool "two words" > /dev/null 2>&1 < /dev/null)
+  eq "after the update the old name does not start any more" "$(calls)" 0
+  out=$(env SHELL=/bin/bash POOL_REPO="$UP" bash -s claude < "$POOL/../install.sh" 2>&1); rc=$?
+  eq "the install line repairs it" "$rc" 0
+  eq "… in the same folder" "$(readlink "$HOME/.local/bin/claudefullpool")" "$CL/claudefullpool/claudefullpool"
   has "… the accounts moved along" "$(cat "$CL/claudefullpool/accounts.conf")" "acct3"
   has "… the changed setting too" "$(cat "$CL/claudefullpool/pool.conf")" "SWITCH_AT=77"
   check "… and the quota numbers" test -f "$CL/claudefullpool/state/usage/acct2.json"
   eq "… no hook of the old folder is left" "$(cat "$A1/settings.json" "$A2/settings.json" "$A3/settings.json" | grep -c 'claudepool/hooks')" 0
   eq "… the new ones are there once" "$(jq '[.hooks[][].hooks[]] | length' "$A2/settings.json")" 4
   out=$(cd "$WORK" && timeout 60 claudepool again 2>&1 < /dev/null)
-  hasnt "the second start says nothing more about it" "$out" "is called claudefullpool now"
-  eq "… and works" "$(calls)" 2
+  eq "the old name works again" "$(calls)" 1
   out=$(cd "$WORK" && timeout 60 claudefullpool again 2>&1 < /dev/null)
-  eq "the new name works" "$(calls)" 3
+  eq "the new name works" "$(calls)" 2
   has "doctor is happy" "$("$HOME/.local/bin/claudefullpool" doctor 2>&1)" "All good"
 else
   echo "  skipped: this clone does not have the old version $OLD"
@@ -748,7 +748,7 @@ git config --file "$T/gitconfig" user.name t; git config --file "$T/gitconfig" u
 unset CLAUDEFULLPOOL_HOME CLAUDEFULLPOOL_STATE CLAUDEFULLPOOL_ACCOUNTS CLAUDEFULLPOOL_CONF CLAUDEFULLPOOL_CLAUDE_BIN POOL_NO_UPDATE
 ln -s "$HERE/fake-claude" "$T/bin/claude"; printf '#!/bin/sh\necho codex-cli 0.180.0\n' > "$T/bin/codex"; chmod +x "$T/bin/codex"
 UP="$T/upstream"; mkdir "$UP"; git -C "$UP" init -q; git -C "$UP" symbolic-ref HEAD refs/heads/main
-(cd "$POOL/.." && cp -r claudepool codexfullpool update.sh install.sh .gitignore "$UP/" && mkdir "$UP/claudefullpool" \
+(cd "$POOL/.." && cp -r codexfullpool update.sh install.sh .gitignore "$UP/" && mkdir "$UP/claudefullpool" \
   && cp -r claudefullpool/claudefullpool claudefullpool/lib claudefullpool/hooks claudefullpool/pool.conf.example "$UP/claudefullpool/")
 git -C "$UP" add -A; git -C "$UP" commit -qm one
 piped() { env SHELL=/bin/bash POOL_REPO="$UP" PATH="$T/bin:/usr/bin:/bin" bash -s "$@" < "$POOL/../install.sh" 2>&1; }     # as "curl … | bash" does it

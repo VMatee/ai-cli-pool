@@ -862,7 +862,6 @@ take_over() {             # an older "claudepool" on this PC: go on with its acc
   old=$(readlink -f "$HOME/.local/bin/claudepool" 2>/dev/null) && old=$(dirname "$old") || return 0
   [ "$old" != "$(norm_path "$POOL_HOME")" ] && [ -f "$old/accounts.conf" ] || return 0
   for p in $(pgrep -u "$(id -u)" -f claudepool); do
-    [ "$p" != "$PPID" ] || continue           # ../claudepool/claudepool, which starts this
     f=$({ tr '\0' '\n' < "/proc/$p/cmdline"; } 2>/dev/null | head -n 2 | grep -aE '(^|/)claudepool$')
     if [ -n "$f" ] && [ "$(cd "/proc/$p/cwd" 2>/dev/null && readlink -f "$f")" = "$old/claudepool" ]; then found+="$p "; fi
   done

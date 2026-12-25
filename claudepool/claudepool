@@ -1,7 +1,0 @@
-#!/usr/bin/env bash
-# "claudepool" is called "claudefullpool" now. Where it was installed under the old name, this takes the
-# accounts and settings along once and then starts the new command.
-NEW=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../claudefullpool/claudefullpool
-"$NEW" setup || exit 1
-echo "claudepool is called claudefullpool now. (The old name keeps working on this PC.)"
-exec "$NEW" "$@"

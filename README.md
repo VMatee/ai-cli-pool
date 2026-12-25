@@ -112,5 +112,3 @@ So, before every push:
    - `claudefullpool/tests/run-tests.sh` (half a minute): `claudefullpool`, the updates and the installer.
    - `tests/run.sh` (about a minute): both tools with the real Claude Code and the real Codex.
 2. Never commit logins, `accounts.conf`, `pool.conf` or `state/`.
-
-`claudepool/` is only there for PCs that installed `claudefullpool` under its first name.
