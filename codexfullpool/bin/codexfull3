@@ -1,5 +1,0 @@
-#!/usr/bin/env bash
-# codexfull3: Codex in --yolo mode using account 3 (profile ~/.codex-account3).
-export CODEX_HOME="$HOME/.codex-account3"
-[ -d "$CODEX_HOME" ] || mkdir -m 700 "$CODEX_HOME"
-exec codex --yolo "$@"

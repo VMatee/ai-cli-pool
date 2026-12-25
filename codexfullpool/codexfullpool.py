@@ -1,509 +1,1304 @@
 #!/usr/bin/env python3
-import argparse
-import base64
+"""codexfullpool - Codex CLI on several ChatGPT accounts. "codexfullpool help" shows the commands.
+
+How it works: Codex's terminal screen talks to a Codex "app server" through this program. When a turn
+fails because of a usage limit, this program signs the app server in to another account and continues
+the same conversation. If every account is used up, it stands by until one resets, then continues.
+Only ChatGPT subscription logins are used, never an API key.
+"""
+import sys
+
+if sys.version_info < (3, 9):
+    sys.exit("codexfullpool needs Python 3.9 or newer (this is %s)." % sys.version.split()[0])
+
 import asyncio
+import base64
+import fcntl
 import json
 import os
-import sys
+import re
+import shutil
+import signal
+import subprocess
 import tempfile
-from contextlib import AsyncExitStack, asynccontextmanager
-from pathlib import Path
+import time
+from contextlib import asynccontextmanager
 from datetime import datetime
+from pathlib import Path
+from typing import NamedTuple, Optional
 
-from websockets.asyncio.client import unix_connect
-from websockets.asyncio.server import unix_serve
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE / "vendor" / "websockets-15.0.1-py3-none-any.whl"))
+from websockets.asyncio.client import unix_connect  # noqa: E402
+from websockets.asyncio.server import unix_serve  # noqa: E402
+from websockets.exceptions import ConnectionClosed  # noqa: E402
+
+TESTED_CODEX = ("0.179.0", "0.180.0")     # the oldest and the newest Codex this was tested with
+SWITCH_AT = 95          # % of the 5-hour quota used: move to another account when a turn ends
+LONGEST_NAP = 300       # while standing by, check the quota again at least this often (seconds)
+RETRY = 60              # the same, when it is not known when an account can be used again
 
 HOME = Path.home()
-PROFILES = [HOME / name for name in (".codex", ".codex-account2", ".codex-account3")]
-# Accounts the pool may use. An account list such as 1,2 on the command line
-# narrows it, and every account choice (start, switch, wait) goes through select().
-POOL = list(PROFILES)
+POOL_HOME = HOME / ".codexfullpool"      # Codex keeps the pool's conversations here
+OWN = POOL_HOME / "pool"                 # our own files: event log and running sessions
+RUNS, LOG = OWN / "runs", OWN / "pool.log"
+
+YOLO = ["--dangerously-bypass-approvals-and-sandbox"]
+YOLO_CONFIG = ["-c", 'approval_policy="never"', "-c", 'sandbox_mode="danger-full-access"']
+# No questions that would block an automatic start: "update Codex?" and "switch to a cheaper model?"
+QUIET = ["-c", "check_for_update_on_startup=false", "-c", "notice.hide_rate_limit_model_nudge=true"]
 INIT = {"clientInfo": {"name": "codexfullpool", "version": "1"}, "capabilities": {"experimentalApi": True}}
+CONTINUE = ("The last turn was cut off by a limit of the account, which is solved now. First check where the work "
+            "stands (git status, the files you were editing, anything that was running), then continue from "
+            "where you stopped. If it was already finished, just say so.")
+LIMIT, LOGGED_OUT = "reached its usage limit", "is logged out"      # why another account has to go on
+
+COLOR = sys.stdout.isatty()
+B, D, RED, GRN, YEL, CYN, N = (("\033[1m", "\033[2m", "\033[31m", "\033[32m", "\033[33m", "\033[36m", "\033[0m")
+                               if COLOR else ("",) * 7)
+OK, BAD, WRN = f"{GRN}✓{N}", f"{RED}✗{N}", f"{YEL}!{N}"
+
+HELP = f"""{B}codexfullpool{N} — Codex on several ChatGPT accounts, in yolo mode (full permission, no questions)
+
+{B}Log in{N}   {D}— once for each account{N}
+  codexfullpool login 1          log in account 1   (login 2, login 3, … the same way)
+
+{B}Start{N}    {D}— in your project folder{N}
+  codexfullpool                  use the account with the most quota left; switch by itself at a limit
+  codexfullpool 1,2              use only accounts 1 and 2
+  codexfullpool 1                use only account 1
+  codexfullpool manual           ask me before switching        {D}(also: codexfullpool 1,2 manual){N}
+  codexfullpool resume           choose an old conversation     {D}(also: codexfullpool 1,2 resume){N}
+  codexfullpool continue         open the last conversation in this folder
+
+  When all accounts are used up, it stands by until one resets and then continues by itself.
+
+{B}While it runs{N}   {D}— in a second terminal{N}
+  codexfullpool status           quota of every account
+  codexfullpool switch           move the open conversation to another account now   {D}(switch 2 = to account 2){N}
+
+{B}More{N}
+  codexfullpool update           get the latest version now     {D}(also done at every start){N}
+  codexfullpool doctor           check that everything works
+  codexfullpool log              what happened: starts, limits, switches
+  codexfullpool uninstall        remove the command             {D}(logins and conversations stay){N}
+
+Guide: https://github.com/VMatee/ai-cli-pool"""
+
+
+# ============================== small helpers ==============================
+
+def say(text=""):
+    print(text, flush=True)
+
+
+def info(text):
+    print(f"{CYN}[codexfullpool]{N} {text}", file=sys.stderr, flush=True)
+
+
+def die(text):
+    print(f"{CYN}[codexfullpool]{N} {RED}{text}{N}", file=sys.stderr, flush=True)
+    raise SystemExit(1)
+
+
+def pretty(path):
+    text = str(path)
+    return "~" + text[len(str(HOME)):] if text == str(HOME) or text.startswith(str(HOME) + "/") else text
+
+
+def clock(when):
+    """18:40 today, or "Tue 18:40" on another day."""
+    at = datetime.fromtimestamp(when)
+    return at.strftime("%H:%M") if at.date() == datetime.now().date() else at.strftime("%a %H:%M")
+
+
+def span(seconds):
+    seconds = max(0, int(seconds))
+    if seconds >= 3600:
+        return f"{seconds // 3600}h {seconds % 3600 // 60:02}m"
+    return f"{seconds // 60}m" if seconds >= 60 else f"{seconds}s"
+
+
+def log(event):
+    try:
+        OWN.mkdir(parents=True, exist_ok=True)
+        with LOG.open("a") as out:
+            out.write(f"{datetime.now():%F %T}  {event}\n")
+        if LOG.stat().st_size > 1_000_000:
+            LOG.write_text("".join(LOG.read_text().splitlines(True)[-3000:]))
+    except OSError:
+        pass
+
+
+# ============================== accounts ==============================
+
+def home_of(n):
+    return HOME / (".codex" if n == 1 else f".codex-account{n}")
+
+
+def acct(n):
+    return f"acct{n}"
+
+
+def known_accounts():
+    """Account 1, and every ~/.codex-account<N> folder on this PC."""
+    found = {1}
+    for path in HOME.glob(".codex-account*"):
+        match = re.fullmatch(r"\.codex-account([1-9]\d*)", path.name)
+        if match and int(match[1]) > 1 and path.is_dir():
+            found.add(int(match[1]))
+    return sorted(found)
+
+
+class Login(NamedTuple):
+    token: str
+    account_id: str
+    user: str
+    email: str
+    plan: str
+
+
+def claims_of(token):
+    part = token.split(".")[1]
+    return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+
+
+def read_login(n):
+    """The ChatGPT login saved for this account, or None. An API key does not count as a login."""
+    try:
+        saved = json.loads((home_of(n) / "auth.json").read_text())["tokens"]
+        token = saved["access_token"]
+        claims = claims_of(token)
+        about = claims.get("https://api.openai.com/auth") or {}
+        email = (claims.get("https://api.openai.com/profile") or {}).get("email") or ""
+        if not email and saved.get("id_token"):
+            email = claims_of(saved["id_token"]).get("email") or ""
+        account_id = saved.get("account_id") or about["chatgpt_account_id"]
+        return Login(token, account_id, str(claims.get("sub")), email, about.get("chatgpt_plan_type") or "?")
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+        return None
+
+
+def usable_logins(numbers, tell=True):
+    """The logged-in accounts among these. Two accounts with the same login share one quota: keep the first."""
+    seen, result = {}, []
+    for n in numbers:
+        login = read_login(n)
+        if not login:
+            if tell:
+                info(f"{YEL}{acct(n)} is not logged in — log it in with: codexfullpool login {n}{N}")
+            continue
+        key = (login.account_id, login.user)
+        if key in seen:
+            if tell:
+                info(f"{YEL}{acct(n)} has the same login as {acct(seen[key])}, so it is not used. "
+                     f"Use another ChatGPT account: codexfullpool login {n}{N}")
+            continue
+        seen[key] = n
+        result.append(n)
+    return result
+
+
+# ============================== talking to Codex ==============================
+
+def clean_env(codex_home):
+    """Codex must use the ChatGPT logins, not a key that happens to be set in this terminal."""
+    env = {k: v for k, v in os.environ.items() if k not in ("CODEX_API_KEY", "CODEX_ACCESS_TOKEN")}
+    env["CODEX_HOME"] = str(codex_home)
+    return env
 
 
 @asynccontextmanager
-async def server(home, *options):
+async def app_server(codex_home, *options, extra_env=None, errors=asyncio.subprocess.DEVNULL):
     proc = await asyncio.create_subprocess_exec(
-        "codex", "app-server", *options, env={**os.environ, "CODEX_HOME": str(home)},
-        stdin=-1, stdout=-1, stderr=asyncio.subprocess.DEVNULL, limit=32 << 20)
+        "codex", "app-server", *options, env={**clean_env(codex_home), **(extra_env or {})},
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=errors, limit=64 << 20)
     try:
         yield proc
     finally:
         if proc.returncode is None:
             proc.terminate()
-        await proc.wait()
+            try:
+                await asyncio.wait_for(proc.wait(), 8)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
 
 
 class RPC:
-    def __init__(self, send, recv):
-        self.send, self.recv = send, recv
-        self.seq = 0
+    """Requests to an app server, one at a time."""
 
-    async def call(self, method, params):
-        self.seq += 1
-        await self.send(json.dumps(dict(method=method, params=params, id=self.seq)))
-        async def receive():
-            while True:
-                raw = await self.recv()
-                if not raw:
-                    raise RuntimeError("app server closed")
-                msg = json.loads(raw)
-                if msg.get("id") == self.seq and "method" not in msg:
-                    if "error" in msg:
-                        raise RuntimeError(method + " failed")
-                    return msg["result"]
-        return await asyncio.wait_for(receive(), timeout=25)
+    def __init__(self, send, receive):
+        self.send, self.receive, self.last = send, receive, 0
+        self.lock = asyncio.Lock()
+
+    async def call(self, method, params, timeout=25):
+        async with self.lock:
+            self.last += 1
+            await self.send(json.dumps({"id": self.last, "method": method, "params": params}))
+            return await asyncio.wait_for(self._answer(method), timeout)
+
+    async def _answer(self, method):
+        while True:
+            raw = await self.receive()
+            if not raw:
+                raise RuntimeError("the Codex app server closed")
+            msg = json.loads(raw)
+            if msg.get("id") == self.last and "method" not in msg:
+                if "error" in msg:
+                    raise RuntimeError(f"{method}: {(msg['error'] or {}).get('message', 'failed')}")
+                return msg["result"]
 
 
 @asynccontextmanager
-async def local_rpc(home):
-    async with server(home) as proc:
-        async def send(msg):
-            proc.stdin.write((msg + "\n").encode())
+async def ask_codex(codex_home, *options):
+    """A short-lived app server, to read something from one Codex folder."""
+    async with app_server(codex_home, *options) as proc:
+        async def send(text):
+            proc.stdin.write((text + "\n").encode())
             await proc.stdin.drain()
         rpc = RPC(send, proc.stdout.readline)
         await rpc.call("initialize", INIT)
         yield rpc
 
 
-async def probe(home, refresh=False):
-    async with local_rpc(home) as rpc:
-        if refresh:
-            await rpc.call("account/read", {"refreshToken": True})
-        usage = await rpc.call("account/rateLimits/read", {"supportsLunaReserve": False})
-        limits = usage["rateLimits"]
-        windows = [w for w in (limits["primary"], limits["secondary"]) if w]
-        five = next(w for w in windows if w["windowDurationMins"] == 300)
-        available = 100 - five["usedPercent"]
-        if any(w["usedPercent"] >= 100 for w in windows) or limits.get("spendControlReached") or usage.get("ordinaryUsageAllowed") is False:
-            available = 0
-        return available
+# ============================== quota ==============================
+
+class Quota(NamedTuple):
+    left: int                    # % of the 5-hour quota left
+    reset: Optional[int]         # when the 5-hour quota resets
+    week_used: Optional[int]
+    free_at: Optional[int]       # used up until then; None = can be used now
 
 
-def tokens(home):
-    auth = json.loads((home / "auth.json").read_text())["tokens"]
-    return dict(accessToken=auth["access_token"], chatgptAccountId=auth["account_id"])
+def parse_quota(usage):
+    limits = usage["rateLimits"]
+    now = int(time.time())
+    windows = [w for w in (limits.get("primary"), limits.get("secondary")) if w]
+    windows.sort(key=lambda w: w.get("windowDurationMins") or 0)
+    short = next((w for w in windows if (w.get("windowDurationMins") or 0) <= 1440), None)
+    week = next((w for w in windows if (w.get("windowDurationMins") or 0) > 1440), None)
+    main = short or week
+    left = 100 - round(main["usedPercent"]) if main else 100
+    full = [w for w in windows if w["usedPercent"] >= 100]
+    free_at = None
+    if full or limits.get("spendControlReached") or usage.get("ordinaryUsageAllowed") is False:
+        resets = [w["resetsAt"] for w in (full or windows) if w.get("resetsAt")]
+        free_at = max(max(resets) if full and resets else min(resets, default=now + 1800), now + 1)
+        left = 0
+    return Quota(max(0, min(100, left)), main.get("resetsAt") if main else None,
+                 round(week["usedPercent"]) if week else None, free_at)
 
 
-async def select(excluded=(), *, quiet=False, wait_if_exhausted=False):
-    homes = [h for h in POOL if (h / "auth.json").is_file() and h not in excluded]
-    def identity(home):
-        auth = tokens(home)
-        payload = auth["accessToken"].split(".")[1]
-        claims = json.loads(base64.urlsafe_b64decode(payload + "==="))
-        return auth["chatgptAccountId"], claims["sub"]
+async def read_quota(n):
+    async with ask_codex(home_of(n)) as rpc:
+        return parse_quota(await rpc.call("account/rateLimits/read", {"supportsLunaReserve": False}))
 
-    seen = {identity(h): h for h in excluded}
-    unique = []
-    for home in homes:
-        try:
-            key = identity(home)
-        except (KeyError, ValueError, IndexError, OSError):
-            print(f"{home.name} requires a ChatGPT login", file=sys.stderr)
+
+async def read_quotas(numbers):
+    """{account: Quota, or the error}"""
+    results = await asyncio.gather(*(asyncio.wait_for(read_quota(n), 40) for n in numbers), return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException) and not isinstance(result, Exception):
+            raise result
+    return dict(zip(numbers, results))
+
+
+def best_account(quotas, not_before=None):
+    """(the account with the most quota left or None, when the first used-up account is free again)"""
+    now, choices, waits = time.time(), [], []
+    for n, quota in quotas.items():
+        if not isinstance(quota, Quota):
             continue
-        if key in seen:
-            print(f"{home.name} shares the login of {seen[key].name}", file=sys.stderr)
-            continue
-        seen[key] = home
-        unique.append(home)
-    homes = unique
-    results = await asyncio.gather(*(probe(h) for h in homes), return_exceptions=True)
-    choices = []
-    for home, value in zip(homes, results):
-        if isinstance(value, Exception):
-            print(f"{home.name} quota unavailable ({type(value).__name__})", file=sys.stderr)
+        until = max(quota.free_at or 0, (not_before or {}).get(n, 0))
+        if until > now:
+            waits.append(until)
         else:
-            if not quiet:
-                print(f"{home.name} eligible 5h capacity {value}%", file=sys.stderr)
-            if value:
-                choices.append((value, home))
-    if choices:
-        return max(choices, key=lambda x: x[0])[1]
-    if wait_if_exhausted and any(value == 0 for value in results):
-        which = "all signed-in accounts" if POOL == PROFILES else ", ".join(label(h) for h in POOL)
-        print(f"Quota exhausted. Checking {which} every minute. Press Ctrl-C to stop.", flush=True)
-        return await recovered_account(None, True)
-    return None
+            choices.append((quota.left, -(quota.week_used or 0), -n))
+    return (-max(choices)[2] if choices else None), (min(waits) if waits else None)
 
 
-async def recovered_account(current, whole_pool):
-    while True:
-        await asyncio.sleep(60)
-        if whole_pool:
-            candidate = await select(quiet=True)
-            if candidate:
-                return candidate
-        else:
-            try:
-                if await probe(current) > 0:
-                    return current
-            except (RuntimeError, ValueError, OSError, asyncio.TimeoutError):
-                continue
+def nap(until):
+    """How long to sleep before looking at the quota again."""
+    return min(LONGEST_NAP, max(5, until - time.time() + 3)) if until else RETRY
 
 
-def quota_error(error):
-    return isinstance(error, dict) and error.get("codexErrorInfo") == "usageLimitExceeded"
+# ============================== saved conversations ==============================
+
+def history_homes():
+    return [h for h in [POOL_HOME, *map(home_of, known_accounts())] if h.is_dir()]
 
 
-def pool_message(raw, msg):
-    # Keep the real failure for routing. Give the TUI the pool's recovery
-    # message instead of triggering its native quota purchase workflow.
-    method = msg.get("method")
-    params = msg.get("params") or {}
-    error = params.get("error") if method == "error" else None
-    if method == "turn/completed":
-        error = params["turn"].get("error")
-    if quota_error(error):
-        visible = json.loads(raw)
-        body = visible["params"]
-        target = body["turn"]["error"] if method == "turn/completed" else body["error"]
-        target.update(codexErrorInfo="other", additionalDetails=None,
-                      message="Account quota reached. The pool will check other accounts and wait for quota if necessary.")
-        return json.dumps(visible)
-    result = msg.get("result")
-    if isinstance(result, dict) and "rateLimitUpsell" in result:
-        return json.dumps({**msg, "result": {**result, "rateLimitUpsell": None}})
-    return raw
-
-
-async def history(home, cwd):
-    rows = []
-    async with local_rpc(home) as rpc:
-        cursor = None
-        while True:
-            page = await rpc.call("thread/list", {
-                "cwd": cwd, "cursor": cursor, "limit": 100, "sortKey": "updated_at",
-                "sourceKinds": ["cli", "vscode", "exec", "appServer", "unknown"]})
-            rows.extend((home, t) for t in page["data"])
-            cursor = page.get("nextCursor")
-            if not cursor:
-                return rows
-
-
-def label(home):
-    return f"account {PROFILES.index(home) + 1}" if home in PROFILES else "pool"
-
-
-def display(text):
-    return " ".join("".join(c if c.isprintable() else " " for c in text).split())
-
-
-async def choose_history(pool, cwd):
-    homes = [h for h in [pool, *PROFILES] if h.is_dir()]
-    results = await asyncio.gather(*(history(h, cwd) for h in homes), return_exceptions=True)
-    rows = []
-    for home, result in zip(homes, results):
+async def conversations(cwd):
+    """Every saved conversation (in this folder, or in all folders), newest first: [(codex home, thread)]"""
+    async def listing(codex_home):
+        rows, cursor = [], None
+        async with ask_codex(codex_home) as rpc:
+            while True:
+                page = await rpc.call("thread/list", {
+                    "cwd": cwd, "cursor": cursor, "limit": 100, "sortKey": "updated_at",
+                    "sourceKinds": ["cli", "vscode", "exec", "appServer", "unknown"]})
+                rows += [(codex_home, t) for t in page["data"] if not t.get("parentThreadId")]
+                cursor = page.get("nextCursor")
+                if not cursor:
+                    return rows
+    homes = history_homes()
+    found = []
+    for codex_home, result in zip(homes, await asyncio.gather(*map(listing, homes), return_exceptions=True)):
         if isinstance(result, Exception):
-            print(f"Could not list {label(home)} sessions ({type(result).__name__}).", file=sys.stderr)
+            info(f"{YEL}Could not list the conversations in {pretty(codex_home)}: {result}{N}")
         else:
-            rows.extend(result)
-    rows.sort(key=lambda row: row[1]["updatedAt"], reverse=True)
-    if not rows:
-        if cwd:
-            raise SystemExit(f"No saved sessions in {cwd}. Use codexfullpool resume --all to browse other folders.")
-        raise SystemExit("No saved sessions found.")
-    matches = rows
+            found += result
+    return sorted(found, key=lambda row: row[1]["updatedAt"], reverse=True)
+
+
+def one_line(text, width):
+    text = " ".join("".join(c if c.isprintable() else " " for c in text).split())
+    return text if len(text) <= width else text[:width - 1] + "…"
+
+
+def choose_conversation(rows):
+    shown = rows
     while True:
-        for number, (home, thread) in enumerate(matches, 1):
-            title = display(thread.get("name") or thread.get("preview") or "(untitled)")[:90]
+        for number, (_, thread) in reversed(list(enumerate(shown, 1))):
+            title = one_line(thread.get("name") or thread.get("preview") or "(untitled)", 80)
             stamp = datetime.fromtimestamp(thread["updatedAt"]).strftime("%Y-%m-%d %H:%M")
-            print(f"{number:4}  {stamp}  {label(home):9}  {title}  {display(thread['cwd'])}")
+            say(f"{B}{number:4}{N}  {D}{stamp}{N}  {title}  {D}{pretty(thread['cwd'])}{N}")
         try:
-            value = input("Session number, search text, or q to quit > ").strip()
-        except EOFError:
+            answer = input("Number to open, a word to search, or q to quit: ").strip()
+        except (EOFError, KeyboardInterrupt):
             raise SystemExit(0)
-        if value.lower() == "q":
+        if answer.lower() == "q":
             raise SystemExit(0)
-        if value.isdecimal():
-            index = int(value) - 1
-            if 0 <= index < len(matches):
-                return matches[index]
-            print("Choose a number from the list.")
+        if answer.isdecimal():
+            if 1 <= int(answer) <= len(shown):
+                return shown[int(answer) - 1]
+            say("That number is not in the list.")
             continue
-        matches = [(h, t) for h, t in rows if value.casefold() in
-                   " ".join([label(h), t["id"], t["cwd"], t.get("name") or "", t.get("preview") or ""]).casefold()]
-        if not matches:
-            print("No matches. Enter another search or press Enter to show all.")
+        shown = [(h, t) for h, t in rows if answer.casefold() in
+                 " ".join([t["id"], t["cwd"], t.get("name") or "", t.get("preview") or ""]).casefold()]
+        if not shown:
+            say("Nothing found. Search again, or press Enter to see all.")
+            shown = []
 
 
-async def run(args):
-    if args.status:
-        await select()
-        return
-    pool = HOME / ".codexfullpool"
-    session_home = pool
-    session_cwd = None
-    if args.cli_args in (["resume"], ["resume", "--all"]):
-        cwd = None if "--all" in args.cli_args else os.getcwd()
-        session_home, thread = await choose_history(pool, cwd)
-        args.cli_args = ["resume", thread["id"]]
-        if Path(thread["cwd"]).is_dir():
-            session_cwd = thread["cwd"]
-    active = PROFILES[args.account - 1] if args.account else await select(wait_if_exhausted=args.auto_switch)
-    if active and not (active / "auth.json").is_file():
-        raise SystemExit(f"Sign in first with: codexfullpool {args.account} login")
-    if not active:
-        raise SystemExit("No account with verified available quota.")
-    pool = HOME / ".codexfullpool"
-    pool.mkdir(mode=0o700, exist_ok=True)
-    config = pool / "config.toml"
-    if not config.exists() and (PROFILES[0] / config.name).exists():
-        config.symlink_to(PROFILES[0] / config.name)
-    with tempfile.TemporaryDirectory(prefix="codexpool-") as tmp:
-        backend = tmp + "/backend"
-        frontend = tmp + "/frontend"
-        async with server(session_home, "-c", 'cli_auth_credentials_store="ephemeral"', "--listen", "unix://" + backend) as proc:
-            for _ in range(200):
-                if Path(backend).exists():
-                    break
-                if proc.returncode is not None:
-                    raise SystemExit("Pool app server failed to start.")
-                await asyncio.sleep(.05)
-            async with unix_connect(backend, uri="ws://localhost/rpc", proxy=None, max_size=None) as control, AsyncExitStack() as cleanup:
-                inbox = asyncio.Queue()
-                async def monitor():
-                    try:
-                        async for raw in control:
-                            msg = json.loads(raw)
-                            if msg.get("method") == "account/chatgptAuthTokens/refresh":
-                                try:
-                                    await probe(active, refresh=True)
-                                    reply = {"result": {**tokens(active), "chatgptPlanType": None}}
-                                except Exception:
-                                    reply = {"error": {"code": -32000, "message": "Profile refresh failed"}}
-                                await control.send(json.dumps({"id": msg["id"], **reply}))
-                            elif "id" in msg and "method" not in msg:
-                                await inbox.put(raw)
-                    finally:
-                        await inbox.put(None)
-                reader = asyncio.create_task(monitor())
-                async def stop_monitor():
-                    reader.cancel()
-                    await asyncio.gather(reader, return_exceptions=True)
-                cleanup.push_async_callback(stop_monitor)
-                session_id = None
-                rpc = RPC(control.send, inbox.get)
-                await rpc.call("initialize", INIT)
+async def find_conversation(wanted):
+    async def look(codex_home):
+        async with ask_codex(codex_home) as rpc:
+            return codex_home, (await rpc.call("thread/read", {"threadId": wanted, "includeTurns": False}))["thread"]
+    for result in await asyncio.gather(*map(look, history_homes()), return_exceptions=True):
+        if not isinstance(result, Exception):
+            return result
+    die(f"No saved conversation with the id {wanted}. See the list with: codexfullpool resume --all")
 
-                async def login(home):
-                    await rpc.call("account/login/start", {"type": "chatgptAuthTokens", **tokens(home)})
-                await login(active)
-                print("Starting with", active.name, flush=True)
-                if args.accounts:
-                    print("Pool limited to", ", ".join(label(h) for h in POOL), flush=True)
 
-                async def bridge(ui):
-                    nonlocal active
-                    async with unix_connect(backend, uri="ws://localhost/rpc", proxy=None, max_size=None) as upstream:
-                        models = {}
-                        failed = set()
-                        pending = None
-                        waiting = None
+# ============================== a running session ==============================
 
-                        async def retry(thread):
-                            await upstream.send(json.dumps({"id": "pool-continue", "method": "turn/start",
-                                "params": {"threadId": thread, **({"model": models[thread]} if thread in models else {}), "input": [{"type": "text",
-                                "text": "Continue the interrupted task. Check unfinished actions before retrying.",
-                                "text_elements": []}]}}))
+def turn_error(msg):
+    """The error object, if this message says that a turn failed."""
+    params = msg.get("params") or {}
+    if msg.get("method") == "error" and not params.get("willRetry"):
+        error = params.get("error")
+    elif msg.get("method") == "turn/completed":
+        error = params["turn"].get("error")
+    else:
+        return None
+    return error if isinstance(error, dict) else None
 
-                        async def wait_for_quota(thread):
-                            nonlocal active
-                            candidate = await recovered_account(active, args.auto_switch)
-                            if candidate != active:
-                                await login(candidate)
-                                active = candidate
-                            failed.clear()
-                            await retry(thread)
 
-                        async def requests():
-                            nonlocal active, pending, waiting
-                            async for raw in ui:
-                                msg = json.loads(raw)
-                                method = msg.get("method")
-                                params = msg.get("params") or {}
-                                if method == "turn/start" and params.get("model"):
-                                    models[params["threadId"]] = params["model"]
-                                if args.auto_switch and method == "account/sendAddCreditsNudgeEmail":
-                                    await ui.send(json.dumps({"id": msg["id"], "error": {"code": -32600,
-                                        "message": "Admin requests are disabled while pool auto-switch is enabled."}}))
-                                    continue
-                                if args.auto_switch and method == "account/rateLimits/read":
-                                    raw = json.dumps({**msg, "params": {**params, "supportsLunaReserve": False}})
-                                if pending and msg.get("id") == pending[0] and "method" not in msg:
-                                    _, thread, candidate = pending
-                                    pending = None
-                                    answer = msg.get("result", {}).get("answers", {}).get("quota", {}).get("answers", [])
-                                    if answer == ["Switch"] and candidate:
-                                        await login(candidate)
-                                        active = candidate
-                                        await retry(thread)
-                                    elif answer == ["Wait"]:
-                                        waiting = asyncio.create_task(wait_for_quota(thread))
-                                    continue
-                                if msg.get("method") in ("turn/start", "thread/resume", "thread/start"):
-                                    if waiting:
-                                        waiting.cancel()
-                                        waiting = None
-                                    pending = None
-                                if str(msg.get("id", "")).startswith("pool-choice-"):
-                                    continue
-                                await upstream.send(raw)
+@asynccontextmanager
+async def only_one_renewal(n):
+    """A login can be renewed only once with the same key, so sessions must not do it at the same time."""
+    OWN.mkdir(parents=True, exist_ok=True)
+    with (OWN / f"renew-{n}.lock").open("w") as lock:
+        for _ in range(40):
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                await asyncio.sleep(0.2)
+        yield
 
-                        async def responses():
-                            nonlocal active, pending, waiting, session_id
-                            async for raw in upstream:
-                                msg = json.loads(raw)
-                                method = msg.get("method")
-                                thread = (msg.get("result") or {}).get("thread") if isinstance(msg.get("result"), dict) else None
-                                if method == "thread/started":
-                                    thread = msg["params"]["thread"]
-                                if thread and thread.get("id") and not thread.get("parentThreadId"):
-                                    session_id = thread["id"]
-                                    result = msg.get("result") or {}
-                                    if result.get("model"):
-                                        models[session_id] = result["model"]
-                                if msg.get("id") == "pool-continue" and "method" not in msg:
-                                    if "error" in msg:
-                                        print("Account switched. Enter continue to retry the turn.", file=sys.stderr)
-                                    continue
-                                if method == "account/chatgptAuthTokens/refresh":
-                                    try:
-                                        await probe(active, refresh=True)
-                                        reply = {"result": {**tokens(active), "chatgptPlanType": None}}
-                                    except Exception:
-                                        reply = {"error": {"code": -32000, "message": "Profile refresh failed"}}
-                                    await upstream.send(json.dumps({"id": msg["id"], **reply}))
-                                    continue
-                                await ui.send(pool_message(raw, msg) if args.auto_switch else raw)
-                                if method != "turn/completed":
-                                    continue
-                                p = msg["params"]
-                                error = p["turn"].get("error") or {}
-                                if not quota_error(error):
-                                    if p["turn"]["status"] == "completed":
-                                        failed.clear()
-                                    continue
-                                failed.add(active)
-                                candidate = await select(failed)
-                                thread = p["threadId"]
-                                if waiting:
-                                    waiting.cancel()
-                                if args.auto_switch and candidate:
-                                    await login(candidate)
-                                    active = candidate
-                                    await retry(thread)
-                                elif args.auto_switch:
-                                    waiting = asyncio.create_task(wait_for_quota(thread))
-                                else:
-                                    turn = p["turn"]["id"]
-                                    key = "pool-choice-" + turn
-                                    pending = (key, thread, candidate)
-                                    options = []
-                                    if candidate:
-                                        options.append({"label": "Switch", "description": f"Continue with {candidate.name}."})
-                                    options.append({"label": "Wait", "description": f"Check {active.name} every minute and continue when quota returns."})
-                                    options.append({"label": "Stop", "description": "Leave this session idle."})
-                                    await ui.send(json.dumps({"id": key, "method": "item/tool/requestUserInput",
-                                        "params": {"threadId": thread, "turnId": turn, "itemId": key,
-                                        "isBlocking": True, "autoResolutionMs": None, "questions": [{"id": "quota",
-                                        "header": "Quota", "question": f"{active.name} reached its usage limit. What next?",
-                                        "isOther": False, "isSecret": False, "options": options}]}}))
-                        tasks = [asyncio.create_task(f()) for f in (requests, responses)]
+
+class Link:
+    """One connection of Codex's screen, and its connection to the app server."""
+
+    def __init__(self, screen, server):
+        self.screen, self.server = screen, server
+        self.models = {}                        # conversation -> the model chosen in it
+        self.current = None                     # the conversation on the screen
+
+    async def tell(self, thread, text):
+        """A quiet note: Codex counts it in its corner and shows it with F2."""
+        await self.to_screen({"method": "warning", "params": {"threadId": thread, "message": "codexfullpool: " + text}})
+
+    async def show(self, thread, turn, text):
+        """A line in the conversation. Only for a turn that has ended: Codex shows it as an error of that turn."""
+        await self.to_screen({"method": "error", "params": {"threadId": thread, "turnId": turn, "willRetry": False, "error": {
+            "message": text, "codexErrorInfo": "other", "additionalDetails": None, "misalignment": None}}})
+
+    async def to_screen(self, msg):
+        try:
+            await self.screen.send(json.dumps(msg))
+        except ConnectionClosed:
+            pass
+
+
+class Stopped(NamedTuple):
+    """A turn that another account has to continue."""
+    link: Link
+    turn: str
+    problem: str                                # LIMIT or LOGGED_OUT
+
+
+class Session:
+    def __init__(self, allowed, manual, start, early, words):
+        self.allowed, self.manual, self.active, self.early, self.words = allowed, manual, start, early, words
+        self.run = f"{datetime.now():%Y%m%d-%H%M%S}-{os.getpid()}"
+        self.used = None            # % of the 5-hour quota used, as last reported by the running session
+        self.not_before = {}        # account -> it hit its limit; do not use it before this time
+        self.turn_on = {}           # conversation -> the account its current turn started on
+        self.children = set()       # conversations of sub-agents: the main conversation takes care of them
+        self.typed_in = set()       # conversations the user wrote in, so never a sub-agent
+        self.cut_off = {}           # conversation -> Stopped: to be continued as soon as an account can be used
+        self.recovery = None        # the task that finds quota and continues them
+        self.question = None        # (request id, Link, conversation, future) while a manual question is open
+        self.opened = None          # the conversation to name when the session ends
+        self.tasks, self.links = set(), []
+        self.moving = False         # an early move to another account is being prepared
+        self.token = None           # the login the app server uses now
+        self.dead = {}              # account -> its login that OpenAI refused; skipped until it is logged in again
+        self.renewed = 0            # when the login was last renewed
+        self.renewing = asyncio.Lock()
+
+    # ---- the account in use ----
+
+    async def use(self, n):
+        login = read_login(n)
+        if not login:
+            raise RuntimeError(f"{acct(n)} is not logged in")
+        await self.rpc.call("account/login/start", {
+            "type": "chatgptAuthTokens", "accessToken": login.token, "chatgptAccountId": login.account_id})
+        if n != self.active:
+            self.used = None
+        self.active, self.token = n, login.token
+        self.save()
+
+    def accounts(self):
+        """The accounts this session may use, without those whose login OpenAI refused."""
+        return [n for n in usable_logins(self.allowed, tell=False) if self.dead.get(n) != read_login(n).token]
+
+    async def fresh_tokens(self):
+        """OpenAI no longer accepts the login in use. Renew it, in the account's own Codex folder."""
+        async with self.renewing:
+            n, login = self.active, read_login(self.active)
+            if time.time() - self.renewed > 20 and self.dead.get(n) != self.token:
+                async with only_one_renewal(n):
+                    login = read_login(n)
+                    if login and login.token == self.token:         # no other session has renewed it meanwhile
+                        async with ask_codex(home_of(n)) as rpc:
+                            await rpc.call("account/read", {"refreshToken": True})
+                        login = read_login(n)
+                if not login or login.token == self.token:
+                    self.dead[n] = self.token
+                self.renewed = time.time()
+            if not login or self.dead.get(n) == login.token:
+                raise RuntimeError(f"{acct(n)} is logged out")
+            self.token = login.token
+            return {"accessToken": login.token, "chatgptAccountId": login.account_id, "chatgptPlanType": None}
+
+    async def answer_refresh(self, connection, msg):
+        try:
+            reply = {"result": await self.fresh_tokens()}
+        except Exception as error:
+            reply = {"error": {"code": -32000, "message": str(error)}}
+        await connection.send(json.dumps({"id": msg["id"], **reply}))
+
+    # ---- files that "codexfullpool status" and "codexfullpool switch" use ----
+
+    def save(self):
+        RUNS.mkdir(parents=True, exist_ok=True)
+        data = {"pid": os.getpid(), "account": self.active, "allowed": self.allowed, "mode": self.words,
+                "cwd": os.getcwd(), "waiting": bool(self.cut_off)}
+        temp = RUNS / f"{self.run}.tmp"
+        temp.write_text(json.dumps(data))
+        temp.replace(RUNS / f"{self.run}.json")
+
+    def forget(self):
+        for suffix in ("json", "switch", "answer", "tmp"):
+            (RUNS / f"{self.run}.{suffix}").unlink(missing_ok=True)
+
+    async def watch_for_switch(self):
+        """ "codexfullpool switch" leaves a small file; answer it. """
+        request, answer = RUNS / f"{self.run}.switch", RUNS / f"{self.run}.answer"
+        while True:
+            await asyncio.sleep(0.5)
+            if not request.exists():
+                continue
+            wanted = request.read_text().strip()
+            request.unlink(missing_ok=True)
+            try:
+                text = await self.switch_now(int(wanted) if wanted.isdecimal() else None)
+            except Exception as error:
+                text = f"Could not switch: {error}"
+            answer.write_text(text)
+
+    async def switch_now(self, wanted):
+        if wanted is None:
+            others = [n for n in self.accounts() if n != self.active]
+            wanted, _ = best_account(await read_quotas(others), self.not_before)
+            if wanted is None:
+                return "No other account has quota left right now. Nothing changed."
+        elif wanted == self.active:
+            return f"This session already uses {acct(wanted)}."
+        leaving = self.active
+        await self.use(wanted)
+        self.not_before.pop(wanted, None)
+        self.dead.pop(wanted, None)
+        log(f"MANUAL moved from {acct(leaving)} to {acct(wanted)}  run={self.run}")
+        for link, thread in self.open_links():
+            await link.tell(thread, f"now using {acct(wanted)}, as you asked.")
+        if self.cut_off:
+            self.start_recovery(using=wanted)
+        return f"Moved from {acct(leaving)} to {acct(wanted)}. The conversation stays open."
+
+    def open_links(self):
+        return [(link, link.current) for link in self.links if link.current]
+
+    # ---- when an account can not go on ----
+
+    def account_problem(self, thread, error):
+        """LIMIT or LOGGED_OUT if the turn failed because of the account, else None."""
+        kind, n = error.get("codexErrorInfo"), self.turn_on.get(thread, self.active)
+        if kind == "usageLimitExceeded":
+            return LIMIT
+        if n in self.dead or "unauthorized" in f"{kind} {error.get('message')}".lower():
+            if n == self.active:
+                self.dead[n] = self.token
+            return LOGGED_OUT
+        return None
+
+    def account_failed(self, link, thread, turn, problem):
+        if thread in self.children:             # its main conversation goes on; give that one fresh quota
+            if problem == LIMIT and not self.manual and not self.cut_off and not self.moving \
+                    and self.turn_on.get(thread) == self.active:
+                self.moving = True
+                self.background(self.move_early(link, link.current, used_up=True))
+            return
+        self.cut_off[thread] = Stopped(link, turn, problem)
+        self.save()
+        if not self.recovery or self.recovery.done():
+            self.start_recovery()
+
+    def start_recovery(self, using=None):
+        if self.recovery and not self.recovery.done():
+            self.recovery.cancel()
+        self.close_question()
+        self.recovery = self.background(self.recover(using))
+
+    def background(self, work):
+        task = asyncio.create_task(work)
+        self.tasks.add(task)
+
+        def finished(done):
+            self.tasks.discard(done)
+            if not done.cancelled() and done.exception():
+                log(f"ERROR  {type(done.exception()).__name__}: {done.exception()}")
+        task.add_done_callback(finished)
+        return task
+
+    async def recover(self, using=None):
+        """Find an account with quota, now or after standing by, then continue what was cut off."""
+        failures = 0
+        while True:
+            try:
+                if using is None:
+                    using = await self.find_quota()
+                    if using is None:
+                        return
+                await self.use(using)
+                break
+            except (RuntimeError, OSError, asyncio.TimeoutError) as error:
+                log(f"ERROR  could not move to {acct(using) if using else 'another account'}: {error}")
+                failures += 1
+                using = None
+                await asyncio.sleep(min(60, 5 * failures))
+        waiting, self.cut_off = self.cut_off, {}
+        self.save()
+        for thread, (link, _, _) in waiting.items():
+            log(f"CONTINUE on {acct(self.active)}  [conversation {thread}]")
+            await link.server.send(json.dumps({"id": f"codexfullpool-continue-{thread}", "method": "turn/start", "params": {
+                "threadId": thread, **({"model": link.models[thread]} if link.models.get(thread) else {}),
+                "input": [{"type": "text", "text": CONTINUE, "text_elements": []}]}}))
+
+    async def show_all(self, text):
+        for thread, (link, turn, _) in list(self.cut_off.items()):
+            await link.show(thread, turn, text)
+
+    async def find_quota(self):
+        """The account to continue on. Returns None if the user chose to stop."""
+        leaving, only_this = self.active, False
+        numbers = self.accounts()
+        quotas = await read_quotas(numbers)
+        here = quotas.get(leaving)
+        problem = next((stopped.problem for thread, stopped in self.cut_off.items()
+                        if self.turn_on.get(thread, leaving) == leaving), None)
+        if not problem and isinstance(here, Quota) and not here.free_at:
+            return leaving                      # a late failure from an account that was already left
+        if problem == LIMIT:
+            until = here.free_at or here.reset if isinstance(here, Quota) else None
+            self.not_before[leaving] = until or int(time.time()) + 1800
+            log(f"LIMIT  {acct(leaving)} hit its usage limit — free again about {clock(self.not_before[leaving])}")
+        elif problem == LOGGED_OUT:
+            log(f"LOGIN  {acct(leaving)} is logged out — log it in again: codexfullpool login {leaving}")
+        best, soonest = best_account(quotas, self.not_before)
+
+        if self.manual and problem:
+            choice = await self.ask(leaving, problem, best, quotas)
+            log(f"ASK    {acct(leaving)} {problem} — you chose: {choice}")
+            if choice == "Stop":
+                self.cut_off.clear()
+                self.save()
+                return None
+            if choice == "Wait":
+                only_this, best, soonest = True, None, self.not_before.get(leaving)
+        if best is not None:
+            if best != leaving:
+                log(f"SWITCH {acct(leaving)} → {acct(best)} ({quotas[best].left}% left)")
+                await self.show_all(f"Continuing on {acct(best)} ({quotas[best].left}% left).")
+            return best
+
+        told = None
+        while True:                             # stand by until an account can be used again
+            if told is None or abs((soonest or 0) - told) > 90:
+                told = soonest or 0
+                await self.tell_standby(leaving, only_this, soonest, quotas)
+            await asyncio.sleep(nap(soonest))
+            quotas = await read_quotas([n for n in self.accounts() if n == leaving or not only_this])
+            best, soonest = best_account(quotas, self.not_before)
+            if best is not None:
+                log(f"RESET  {acct(best)} can be used again ({quotas[best].left}% left)")
+                await self.show_all(f"{acct(best)} can be used again. Continuing.")
+                return best
+
+    async def tell_standby(self, leaving, only_this, soonest, quotas):
+        allowed = [leaving] if only_this else self.allowed
+        out = [n for n in allowed if n in self.dead]
+        renew = f" Logged out: {', '.join(map(acct, out))}. Log in again in another terminal: codexfullpool login {out[0]}." if out else ""
+        if soonest:
+            who = ", ".join(acct(n) for n in quotas if n in allowed and self.free_time(n, quotas) == soonest)
+            what = f"{acct(allowed[0])} is" if len(allowed) == 1 else "All accounts are"
+            log(f"WAIT   until about {clock(soonest)} ({who})")
+            await self.show_all(f"{what} used up. Standing by until {clock(soonest)}{f' ({who})' if who and len(allowed) > 1 else ''}, "
+                                f"then this continues by itself. Keep this window open.{renew}")
+        else:
+            log("WAIT   no account can be used right now")
+            await self.show_all(f"No account can be used right now.{renew} Checking again every minute; "
+                                "then this continues by itself. Keep this window open.")
+
+    def free_time(self, n, quotas):
+        quota = quotas.get(n)
+        return max((quota.free_at or 0) if isinstance(quota, Quota) else 0, self.not_before.get(n, 0))
+
+    async def move_early(self, link, thread, used_up):
+        """Auto mode: move before the main conversation runs into the limit.
+
+        Either the account is almost used up at the end of a turn, or a sub-agent already hit the limit.
+        """
+        try:
+            leaving, used = self.active, self.used or 0
+            quotas = await read_quotas(self.accounts())
+            here = quotas.pop(leaving, None)
+            if used_up:
+                self.not_before[leaving] = (here.free_at or here.reset if isinstance(here, Quota) else None) or int(time.time()) + 1800
+            best, _ = best_account(quotas, self.not_before)
+            if best is None or self.active != leaving or self.cut_off:
+                return
+            if not used_up and quotas[best].left <= 100 - used:
+                return
+            await self.use(best)
+            log(f"SWITCH {acct(leaving)} {'hit its limit in a sub-agent' if used_up else f'has used {used}%'} "
+                f"→ {acct(best)} ({quotas[best].left}% left)")
+            if thread:
+                await link.tell(thread, f"{acct(leaving)} is {'' if used_up else 'almost '}used up. "
+                                        f"Now using {acct(best)} ({quotas[best].left}% left).")
+        finally:
+            self.moving = False
+
+    # ---- manual mode: ask what to do ----
+
+    async def ask(self, leaving, problem, best, quotas):
+        thread, (link, turn, _) = next(iter(self.cut_off.items()))
+        until = f"{acct(leaving)} resets (about {clock(self.not_before[leaving])})" if problem == LIMIT else \
+            f"you have logged it in again (codexfullpool login {leaving})"
+        options = []
+        if best is not None:
+            options.append({"label": "Switch", "description": f"Continue on {acct(best)} ({quotas[best].left}% left)."})
+        options += [{"label": "Wait", "description": f"Stand by until {until}, then continue."},
+                    {"label": "Stop", "description": "Do nothing. You can type a message later."}]
+        key = f"codexfullpool-question-{turn}"
+        self.question = (key, link, thread, asyncio.get_running_loop().create_future())
+        await link.to_screen({"id": key, "method": "item/tool/requestUserInput", "params": {
+            "threadId": thread, "turnId": turn, "itemId": key, "isBlocking": True, "autoResolutionMs": None,
+            "questions": [{"id": "account", "header": "Account", "isOther": False, "isSecret": False, "options": options,
+                           "question": f"{acct(leaving)} {'is used up' if problem == LIMIT else problem}. What do you want to do?"}]}})
+        try:
+            return await self.question[3]
+        finally:
+            self.question = None
+
+    def question_answered(self, msg):
+        """Is this the answer to our own question? (Then the app server must not see it.)"""
+        if not str(msg.get("id", "")).startswith("codexfullpool-") or "method" in msg:
+            return False
+        if self.question and msg["id"] == self.question[0] and not self.question[3].done():
+            answers = ((msg.get("result") or {}).get("answers") or {}).get("account") or {}
+            choice = (answers.get("answers") or ["Stop"])[0]
+            self.question[3].set_result(choice if choice in ("Switch", "Wait") else "Stop")
+        return True
+
+    def close_question(self):
+        if self.question:
+            key, link, thread, _ = self.question
+            self.background(link.to_screen({"method": "serverRequest/resolved", "params": {"threadId": thread, "requestId": key}}))
+
+    # ---- between the screen and the app server ----
+
+    async def bridge(self, screen):
+        async with unix_connect(self.backend, uri="ws://localhost/rpc", proxy=None, max_size=None) as server:
+            link = Link(screen, server)
+            self.links.append(link)
+            both = [asyncio.create_task(self.from_screen(link)), asyncio.create_task(self.from_server(link))]
+            try:
+                done, _ = await asyncio.wait(both, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    if task.exception() and not isinstance(task.exception(), ConnectionClosed):
+                        log(f"ERROR  {type(task.exception()).__name__}: {task.exception()}")
+            finally:
+                self.links.remove(link)
+                for task in both:
+                    task.cancel()
+                await asyncio.gather(*both, return_exceptions=True)
+
+    async def from_screen(self, link):
+        async for raw in link.screen:
+            msg = json.loads(raw)
+            method, params = msg.get("method"), msg.get("params") or {}
+            if self.question_answered(msg):
+                continue
+            if method in ("thread/start", "thread/resume", "thread/fork"):      # every conversation gets full permission
+                raw = json.dumps({**msg, "params": {**params, "approvalPolicy": "never", "sandbox": "danger-full-access"}})
+            elif method == "account/rateLimits/read":
+                raw = json.dumps({**msg, "params": {**params, "supportsLunaReserve": False}})
+            elif method == "account/sendAddCreditsNudgeEmail":      # never ask anybody to buy credits
+                await link.to_screen({"id": msg["id"], "error": {"code": -32600, "message": "Switched off by codexfullpool."}})
+                continue
+            elif method == "turn/start":
+                link.current = params.get("threadId")
+                self.typed_in.add(link.current)
+                self.children.discard(link.current)
+                if params.get("model"):
+                    link.models[params["threadId"]] = params["model"]
+                if self.cut_off.pop(params.get("threadId"), None):  # the user typed something while we were waiting
+                    self.save()
+                    if not self.cut_off and self.recovery:
+                        self.close_question()
+                        self.recovery.cancel()
+            await link.server.send(raw)
+
+    async def from_server(self, link):
+        async for raw in link.server:
+            msg = json.loads(raw)
+            method, params = msg.get("method"), msg.get("params") or {}
+            if method == "account/chatgptAuthTokens/refresh":
+                self.background(self.answer_refresh(link.server, msg))
+                continue
+            if str(msg.get("id", "")).startswith("codexfullpool-") and "method" not in msg:
+                if "error" in msg:
+                    log(f"ERROR  could not continue: {msg['error']}")
+                    await link.tell(link.current, 'could not continue by itself. Type "continue".')
+                continue
+            self.keep_track(link, msg)
+            thread, error = params.get("threadId"), turn_error(msg)
+            problem = self.account_problem(thread, error) if error else None
+            if problem:                         # Codex would offer to buy more usage; say it in our words instead
+                error.update(codexErrorInfo="other", additionalDetails=None,
+                             message=f"{acct(self.turn_on.get(thread, self.active))} {problem}.")
+                raw = json.dumps(msg)
+            elif isinstance(msg.get("result"), dict) and msg["result"].get("rateLimitUpsell"):
+                raw = json.dumps({**msg, "result": {**msg["result"], "rateLimitUpsell": None}})
+            await link.screen.send(raw)
+            if method == "turn/completed":
+                turn = params["turn"]
+                if problem:
+                    self.account_failed(link, thread, turn["id"], problem)
+                elif self.early and turn["status"] == "completed" and thread not in self.children \
+                        and (self.used or 0) >= SWITCH_AT and not self.moving:
+                    self.moving = True
+                    self.background(self.move_early(link, thread, used_up=False))
+
+    def keep_track(self, link, msg):
+        method, params, result = msg.get("method"), msg.get("params") or {}, msg.get("result")
+        thread = params.get("thread") if method == "thread/started" else None
+        if not thread and isinstance(result, dict) and isinstance(result.get("thread"), dict):
+            thread = result["thread"]
+            if result.get("model") and thread.get("id"):
+                link.models[thread["id"]] = result["model"]
+        if thread and thread.get("id"):
+            if thread.get("parentThreadId"):
+                self.children.add(thread["id"])
+            else:
+                self.opened = link.current = thread["id"]
+        if method in ("turn/started", "turn/completed") and params["threadId"] not in self.typed_in \
+                and params["turn"].get("rootTurnId") not in (None, params["turn"]["id"]):
+            self.children.add(params["threadId"])               # started by another turn: a sub-agent
+        if method == "turn/started":
+            self.turn_on[params["threadId"]] = self.active
+        elif method == "account/rateLimits/updated":
+            window = (params.get("rateLimits") or {}).get("primary") or {}
+            if window.get("usedPercent") is not None and (window.get("windowDurationMins") or 0) <= 1440:
+                self.used = round(window["usedPercent"])
+
+    # ---- start and stop ----
+
+    async def play(self, codex_home, command, cwd):
+        for folder in (POOL_HOME, home_of(1)):
+            folder.mkdir(mode=0o700, exist_ok=True)
+        own_config, config = POOL_HOME / "config.toml", home_of(1) / "config.toml"
+        if not own_config.exists() and config.exists():
+            own_config.unlink(missing_ok=True)
+            own_config.symlink_to(config)
+        with tempfile.TemporaryDirectory(prefix="codexfullpool-") as temp:
+            self.backend, frontend, errors = f"{temp}/backend", f"{temp}/frontend", open(f"{temp}/errors", "w+")
+            async with app_server(codex_home, "-c", 'cli_auth_credentials_store="ephemeral"', *YOLO_CONFIG,
+                                  "--listen", "unix://" + self.backend, errors=errors,
+                                  extra_env={"CODEXFULLPOOL_RUN": self.run}) as proc:
+                for _ in range(400):
+                    if Path(self.backend).exists():
+                        break
+                    if proc.returncode is not None:
+                        errors.seek(0)
+                        die("Codex could not start:\n" + errors.read()[-1500:])
+                    await asyncio.sleep(0.05)
+                async with unix_connect(self.backend, uri="ws://localhost/rpc", proxy=None, max_size=None) as control:
+                    inbox = asyncio.Queue()
+
+                    async def listen():
                         try:
-                            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                            for task in done:
-                                task.result()
+                            async for raw in control:
+                                msg = json.loads(raw)
+                                if msg.get("method") == "account/chatgptAuthTokens/refresh":
+                                    self.background(self.answer_refresh(control, msg))
+                                elif "id" in msg and "method" not in msg:
+                                    await inbox.put(raw)
+                        except ConnectionClosed:
+                            pass
                         finally:
-                            if waiting:
-                                tasks.append(waiting)
-                            for task in tasks:
-                                task.cancel()
-                            await asyncio.gather(*tasks, return_exceptions=True)
-                async with unix_serve(bridge, frontend, max_size=None):
-                    command = ["codex", "--remote", "unix://" + frontend]
-                    if args.auto_switch:
-                        command.extend(["-c", "notice.hide_rate_limit_model_nudge=true"])
-                    if args.cli_args[:1] != ["resume"]:
-                        command.append("--yolo")
-                    command.extend(args.cli_args)
-                    cli = await asyncio.create_subprocess_exec(*command, cwd=session_cwd)
-                    status = await cli.wait()
-                    again = "codexfullpool " + (args.accounts + " " if args.accounts else "")
-                    if session_home == pool and session_id:
-                        print(f"Resume this saved session: {again}resume {session_id}")
-                    else:
-                        print(f"Open saved sessions: {again}resume")
-                    raise SystemExit(status)
+                            await inbox.put(None)
+                    helpers = [asyncio.create_task(listen())]
+                    self.rpc = RPC(control.send, inbox.get)
+                    try:
+                        await self.rpc.call("initialize", INIT)
+                        await self.use(self.active)
+                        helpers.append(asyncio.create_task(self.watch_for_switch()))
+                        async with unix_serve(self.bridge, frontend, max_size=None):
+                            screen = await asyncio.create_subprocess_exec(
+                                "codex", "--remote", "unix://" + frontend, *QUIET, *command, cwd=cwd, env=clean_env(home_of(1)))
+                            try:
+                                return await screen.wait()
+                            finally:
+                                if screen.returncode is None:
+                                    screen.terminate()
+                                    await screen.wait()
+                    finally:
+                        for task in [*helpers, *self.tasks]:
+                            task.cancel()
+                        await asyncio.gather(*helpers, *self.tasks, return_exceptions=True)
+                        self.forget()
+
+
+# ============================== commands ==============================
+
+class Options(NamedTuple):
+    only: Optional[list]            # account numbers from "codexfullpool 1,2"
+    manual: bool
+    fix: Optional[int]              # start on this account and stay until its real limit
+
+
+async def account_to_start(allowed, options):
+    """Pick the account. When all of them are used up, stand by until one resets."""
+    first = True
+    while True:
+        quotas = await read_quotas(allowed)
+        if first and options.fix:
+            if isinstance(quotas[options.fix], Quota) and quotas[options.fix].free_at:
+                info(f"{YEL}{acct(options.fix)} is used up until about {clock(quotas[options.fix].free_at)} — starting it anyway, as you asked.{N}")
+            return options.fix, quotas[options.fix]
+        best, soonest = best_account(quotas)
+        for n, problem in quotas.items() if first else ():
+            if not isinstance(problem, Quota):
+                info(f"{YEL}{acct(n)}: could not read its quota. If this stays, log it in again: codexfullpool login {n}{N}")
+        if best is not None:
+            return best, quotas[best]
+        if soonest is None:
+            if first:
+                info(f"{YEL}Starting on {acct(allowed[0])} anyway.{N}")
+                return allowed[0], None
+            await asyncio.sleep(RETRY)
+            continue
+        if first:
+            what = f"{acct(allowed[0])} is" if len(allowed) == 1 else "All accounts are"
+            info(f"{what} used up. The first quota is back about {clock(soonest)}. "
+                 "Standing by, then it starts by itself — Ctrl+C to quit.")
+            log(f"WAIT   until about {clock(soonest)} before starting")
+            first = False
+        end = time.time() + nap(soonest)
+        while time.time() < end:
+            if COLOR:
+                print(f"\r  standing by… {span(soonest - time.time())} to go   ", end="", flush=True)
+            await asyncio.sleep(1)
+        if COLOR:
+            print("\r" + " " * 50 + "\r", end="", flush=True)
+
+
+def words_for(options):
+    """The options as the user would type them, for the "continue later" hint."""
+    words = [",".join(map(str, options.only))] if options.only else []
+    if options.fix:
+        words += ["fix", str(options.fix)]
+    if options.manual:
+        words.append("manual")
+    return " ".join(words)
+
+
+async def start(options, action, args):
+    if not shutil.which("codex"):
+        die("Codex is not installed. Install everything with:\n"
+            "  curl -fsSL https://raw.githubusercontent.com/VMatee/ai-cli-pool/main/install.sh | bash")
+    known = known_accounts()
+    for n in (options.only or []) + ([options.fix] if options.fix else []):
+        if n not in known:
+            die(f"{acct(n)} is not set up yet. Log it in with: codexfullpool login {n}")
+    allowed = usable_logins(options.only or known, tell=bool(options.only))
+    if options.fix and options.fix not in allowed:
+        die(f"{acct(options.fix)} can't be used. Check it with: codexfullpool doctor")
+    if not allowed:
+        die(f"No account is logged in yet. Log in with: codexfullpool login {(options.only or [1])[0]}")
+
+    codex_home, cwd, command = POOL_HOME, None, [*YOLO, *args]
+    if action != "new":
+        if action == "id":
+            codex_home, thread = await find_conversation(args[0])
+            args = args[1:]
+        else:
+            rows = await conversations(None if action == "all" else os.getcwd())
+            if not rows:
+                die("No saved conversations in this folder. See all folders with: codexfullpool resume --all"
+                    if action != "all" else "No saved conversations yet.")
+            codex_home, thread = rows[0] if action == "last" else choose_conversation(rows)
+        cwd = thread["cwd"] if Path(thread["cwd"]).is_dir() else None
+        command = ["resume", thread["id"], *args]
+
+    version = codex_version()
+    if older(version, TESTED_CODEX[0]):
+        info(f"{YEL}Codex {version} is older than codexfullpool was tested with. If something fails, run: codex update{N}")
+    n, quota = await account_to_start(allowed, options)
+    mode = "manual" if options.manual else "fixed" if options.fix else "auto"
+    words = mode + (" · " + "+".join(map(acct, options.only)) if options.only else "")
+    left = f" — 5h left {quota.left}%" if isinstance(quota, Quota) else ""
+    info(f"Starting Codex on {B}{acct(n)}{N}{left}  {D}[{words}]{N}")
+    session = Session(allowed, options.manual, n, not options.manual and not options.fix and len(allowed) > 1, words)
+    log(f"START  {acct(n)}  ({words})  run={session.run}  folder={pretty(cwd or os.getcwd())}")
+
+    me, loop = asyncio.current_task(), asyncio.get_running_loop()
+    loop.add_signal_handler(signal.SIGINT, lambda: None)            # Ctrl+C belongs to Codex while it runs
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        loop.add_signal_handler(sig, me.cancel)
+    code = 1
+    try:
+        code = await session.play(codex_home, command, cwd)
+    except asyncio.CancelledError:
+        code = 143
+    finally:
+        log(f"EXIT   {acct(session.active)}  run={session.run}  code={code}")
+    if session.opened:
+        info(f"Open this conversation again:  codexfullpool {(words_for(options) + ' ').lstrip()}resume {session.opened}")
+    return code
+
+
+def live_runs():
+    """Sessions that are open now: {run id: data}"""
+    found = {}
+    for path in sorted(RUNS.glob("*.json")) if RUNS.is_dir() else []:
+        try:
+            data = json.loads(path.read_text())
+            os.kill(data["pid"], 0)
+            found[path.stem] = data
+        except (OSError, ValueError, KeyError):
+            for suffix in ("json", "switch", "answer", "tmp"):
+                path.with_suffix("." + suffix).unlink(missing_ok=True)
+    return found
+
+
+async def cmd_status():
+    numbers = known_accounts()
+    logins = {n: read_login(n) for n in numbers}
+    usable = usable_logins(numbers, tell=False)
+    quotas = await read_quotas([n for n in numbers if logins[n]])
+    best, _ = best_account({n: q for n, q in quotas.items() if n in usable})
+    say(f"{B}Codex account pool{N}  {D}{datetime.now():%a %H:%M}{N}\n")
+    say(f"  {D}{'ACCOUNT':<9} {'5H LEFT':<8} {'5H RESETS':<10} {'WEEK USED':<10} STATUS{N}")
+    for n in numbers:
+        quota = quotas.get(n)
+        cells = ["-", "-", "-"]
+        if not logins[n]:
+            status = f"{RED}not logged in{N} — codexfullpool login {n}"
+        elif not isinstance(quota, Quota):
+            status = f"{RED}could not read the quota{N} — if this stays, run: codexfullpool login {n}"
+        else:
+            cells = [f"{quota.left}%", clock(quota.reset) if quota.reset else "-",
+                     f"{quota.week_used}%" if quota.week_used is not None else "-"]
+            if n not in usable:
+                status = f"{RED}same login as another account{N} — codexfullpool login {n}"
+            elif quota.free_at:
+                status = f"{RED}used up until {clock(quota.free_at)}{N}"
+            else:
+                status = f"{GRN}ready  ← next{N}" if n == best else "ready"
+        say(f"  {acct(n):<9} {cells[0]:<8} {cells[1]:<10} {cells[2]:<10} {status}")
+    runs = live_runs()
+    if runs:
+        say(f"\n  {D}codexfullpool sessions running now:{N}")
+        for run, data in runs.items():
+            waiting = f"  {YEL}standing by for quota{N}" if data.get("waiting") else ""
+            say(f"    {run}   on {acct(data['account'])} ({data['mode']})   in {pretty(data['cwd'])}{waiting}")
+    return 0
+
+
+async def cmd_switch(args):
+    wanted = next((a for a in args if a.isdecimal()), "")
+    run = next((a for a in args if not a.isdecimal()), None) or os.environ.get("CODEXFULLPOOL_RUN")
+    runs = live_runs()
+    if wanted and not read_login(int(wanted)):
+        die(f"{acct(wanted)} is not logged in. Log it in with: codexfullpool login {wanted}")
+    if run and run not in runs:
+        die(f"No running codexfullpool session '{run}'.")
+    if not run:
+        if not runs:
+            die("No codexfullpool session is running.")
+        if len(runs) > 1:
+            say("Several codexfullpool sessions are running:")
+            for name, data in runs.items():
+                say(f"  {name}   on {acct(data['account'])} in {pretty(data['cwd'])}")
+            say(f"Choose one:  codexfullpool switch {wanted + ' ' if wanted else ''}<session>")
+            return 1
+        run = next(iter(runs))
+    answer = RUNS / f"{run}.answer"
+    answer.unlink(missing_ok=True)
+    (RUNS / f"{run}.switch").write_text(wanted)
+    for _ in range(300):
+        await asyncio.sleep(0.2)
+        if answer.exists():
+            await asyncio.sleep(0.05)
+            text = answer.read_text()
+            answer.unlink(missing_ok=True)
+            info(text)
+            return 0 if text.startswith(("Moved", "This session already")) else 1
+    (RUNS / f"{run}.switch").unlink(missing_ok=True)
+    die("The session did not answer. Try again.")
+
+
+def cmd_login(n, args):
+    if not shutil.which("codex"):
+        die("Codex is not installed. Install everything with:\n"
+            "  curl -fsSL https://raw.githubusercontent.com/VMatee/ai-cli-pool/main/install.sh | bash")
+    codex_home = home_of(n)
+    codex_home.mkdir(mode=0o700, exist_ok=True)
+    if not (codex_home / "config.toml").exists():
+        shutil.copyfile(HERE / "config" / "config.toml", codex_home / "config.toml")
+    store = ["-c", 'cli_auth_credentials_store="file"']     # so that the pool can read it
+    if args[:1] == ["status"]:
+        return subprocess.call(["codex", *store, "login", "status"], env=clean_env(codex_home))
+    old = read_login(n)
+    say(f"\n{B}Log in {acct(n)}{N}  {D}{pretty(codex_home)}{N}")
+    if old:
+        say(f"Now: {old.email or '?'} — the new login replaces it.")
+    say(f"A browser page opens (or a link is printed). Sign in with the ChatGPT account you want for {acct(n)}.")
+    say(f"{D}Tip: if the browser is signed in to another ChatGPT account, open the link in a private window.")
+    say(f"No browser on this PC? Press Ctrl+C and run: codexfullpool login {n} --device-auth{N}\n")
+    try:
+        code = subprocess.call(["codex", *store, "login", *args], env=clean_env(codex_home))
+    except KeyboardInterrupt:
+        code = 130
+    login = read_login(n)
+    if code or not login:
+        die(f"The login did not finish. Try again: codexfullpool login {n}")
+    log(f"LOGIN  {acct(n)} logged in")
+    say()
+    info(f"{acct(n)} is logged in as {B}{login.email or '?'}{N}")
+    for other in known_accounts():
+        there = read_login(other) if other != n else None
+        if there and (there.account_id, there.user) == (login.account_id, login.user):
+            info(f"{YEL}{acct(other)} has the same login, so the two share one quota. "
+                 f"Log in with another ChatGPT account: codexfullpool login {n}{N}")
+            return 0
+    try:
+        quota = asyncio.run(asyncio.wait_for(read_quota(n), 40))
+        text = f"used up until {clock(quota.free_at)}" if quota.free_at else f"5h left {quota.left}%"
+        info(f"{GRN}{acct(n)} is ready{N} — {text}. Start with: {B}codexfullpool{N}")
+    except Exception as error:
+        info(f"{YEL}The login is saved, but the quota could not be read yet: {error}{N}")
+    return 0
+
+
+def codex_version():
+    found = re.search(r"\d+\.\d+\.\d+", subprocess.run(["codex", "--version"], capture_output=True, text=True).stdout)
+    return found[0] if found else "?"
+
+
+def older(a, b):
+    return [int(x) for x in a.split(".")] < [int(x) for x in b.split(".")] if "?" not in (a, b) else False
+
+
+async def yolo_works():
+    """Ask Codex itself: does a conversation really get full permission? (Uses no quota.)"""
+    POOL_HOME.mkdir(mode=0o700, exist_ok=True)
+    async with ask_codex(POOL_HOME, *YOLO_CONFIG) as rpc:
+        started = await rpc.call("thread/start", {"cwd": str(HOME), "ephemeral": True,
+                                                  "approvalPolicy": "never", "sandbox": "danger-full-access"})
+        return started["approvalPolicy"] == "never" and started["sandbox"]["type"] == "dangerFullAccess"
+
+
+async def cmd_doctor():
+    problems = 0
+
+    def check(good, text, fix=""):
+        nonlocal problems
+        problems += not good
+        say(f"  {OK if good else BAD} {text}{'' if good or not fix else ' — ' + fix}")
+
+    say(f"{B}General{N}")
+    codex = shutil.which("codex")
+    if not codex:
+        check(False, "Codex is not installed", "run install.sh again")
+        return 1
+    version = codex_version()
+    check(not older(version, TESTED_CODEX[0]), f"Codex {version} {D}(tested with {TESTED_CODEX[0]} to {TESTED_CODEX[1]}){N}",
+          "too old, run: codex update")
+    command = shutil.which("codexfullpool")
+    check(bool(command) and Path(command).resolve() == HERE / "codexfullpool", "the 'codexfullpool' command", "run install.sh again")
+    try:
+        check(await asyncio.wait_for(yolo_works(), 40), "yolo mode: full permission, no questions",
+              "something on this PC forbids it (a managed Codex configuration?)")
+    except Exception as error:
+        check(False, f"yolo mode could not be checked: {error}")
+    numbers = known_accounts()
+    usable = usable_logins(numbers, tell=False)
+    quotas = await read_quotas([n for n in numbers if read_login(n)])
+    for n in numbers:
+        login, quota = read_login(n), quotas.get(n)
+        say(f"\n{B}{acct(n)}{N}  {pretty(home_of(n))}")
+        if not login:
+            check(False, "not logged in", f"run: codexfullpool login {n}")
+            continue
+        check(True, f"logged in as {login.email or '?'} ({login.plan} plan), no API key")
+        if n not in usable:
+            check(False, "the same login as another account", f"run: codexfullpool login {n}")
+        if isinstance(quota, Quota):
+            check(True, f"quota: 5h left {quota.left}%" + (f", used up until {clock(quota.free_at)}" if quota.free_at else ""))
+        else:
+            check(False, f"could not read the quota: {quota or type(quota).__name__}", f"run: codexfullpool login {n}")
+    say()
+    say(f"{GRN}All good.{N} Start with: {B}codexfullpool{N}" if not problems else f"{YEL}{problems} thing(s) to fix — see ✗ above.{N}")
+    return 1 if problems else 0
+
+
+def cmd_log(args):
+    if not LOG.exists():
+        say("No events yet.")
+        return 0
+    count = int(args[0]) if args and args[0].isdecimal() else 30
+    say("\n".join(LOG.read_text().splitlines()[-count:]))
+    return 0
+
+
+def cmd_uninstall():
+    link = HOME / ".local/bin/codexfullpool"
+    if link.is_symlink() and link.resolve() == HERE / "codexfullpool":
+        link.unlink()
+        say(f"{OK} removed the codexfullpool command")
+    say(f"Your logins and conversations are kept in {', '.join(pretty(h) for h in history_homes()) or '~/.codex'}.")
+    return 0
+
+
+def numbers_in(word):
+    """ "1,2" -> [1, 2]; None if it is not a list of account numbers """
+    if not re.fullmatch(r"[1-9]\d*(,[1-9]\d*)*", word):
+        return None
+    return sorted({int(part) for part in word.split(",")})
+
+
+def main(args):
+    only = fix = None
+    manual = False
+    while args:                                         # what comes before the command: 1,2 / manual / fix 1
+        if numbers_in(args[0]) and only is None:
+            only = numbers_in(args.pop(0))
+        elif args[0] in ("manual", "switchoff"):
+            manual = bool(args.pop(0))
+        elif args[0] == "auto":
+            args.pop(0)
+        elif args[0] == "fix" and len(args) > 1 and args[1].isdecimal():
+            fix, args = int(args[1]), args[2:]
+        else:
+            break
+    word = args[0] if args else ""
+    if fix and only and fix not in only:
+        die(f"{acct(fix)} is not one of the accounts {','.join(map(str, only))}.")
+    options = Options(only, manual, fix)
+
+    if word in ("help", "-h", "--help"):
+        say(HELP)
+        return 0
+    if word == "login":
+        rest = args[1:]
+        if rest and rest[0].isdecimal() and int(rest[0]) > 0:
+            return cmd_login(int(rest[0]), rest[1:])
+        if only and len(only) == 1:                     # "codexfullpool 1 login"
+            return cmd_login(only[0], rest)
+        die("Which account? For example: codexfullpool login 1")
+    if word in ("status", "s", "--status"):
+        return asyncio.run(cmd_status())
+    if word == "switch":
+        return asyncio.run(cmd_switch(args[1:]))
+    if word == "doctor":
+        return asyncio.run(cmd_doctor())
+    if word == "log":
+        return cmd_log(args[1:])
+    if word == "uninstall":
+        return cmd_uninstall()
+    if word == "auto-switch":
+        die("This is simpler now: \"codexfullpool\" switches by itself, \"codexfullpool manual\" asks you first.")
+
+    action, rest = "new", args
+    if word == "continue":
+        action, rest = "last", args[1:]
+    elif word == "resume":
+        rest = args[1:]
+        if rest and options.only is None and "," in rest[0] and numbers_in(rest[0]):   # "resume 1,2"
+            options = options._replace(only=numbers_in(rest.pop(0)))
+        if not rest:
+            action = "choose"
+        elif rest[0] in ("--all", "--last"):
+            action = rest.pop(0)[2:]
+        else:
+            action = "id"
+    return asyncio.run(start(options, action, rest))
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(prog="codexfullpool", usage="codexfullpool [1|2|3|LIST] [resume [LIST] [--all|--last|SESSION_ID] | PROMPT]\n       codexfullpool {1,2,3} login [status]\n       codexfullpool auto-switch [true|false]\n"
-                                     "LIST is an account list such as 1,2: the pool uses only those accounts")
-    parser.add_argument("--status", action="store_true")
-    parser.add_argument("--resume", metavar="SESSION_ID")
-    parser.add_argument("cli_args", nargs=argparse.REMAINDER)
-    args = parser.parse_args()
-    words = args.cli_args
-    settings = HOME / ".codexfullpool" / "auto-switch"
     try:
-        saved = settings.read_text().strip()
-    except FileNotFoundError:
-        saved = "true"
-    switch_args = [word.lower() for word in words]
-    if switch_args[:2] == ["config", "auto-switch"]:
-        switch_args = switch_args[1:]
-    if switch_args[:1] == ["auto-switch"]:
-        if len(switch_args) == 1:
-            print(saved)
-        elif len(switch_args) == 2 and switch_args[1] in ("true", "false"):
-            settings.parent.mkdir(mode=0o700, exist_ok=True)
-            with tempfile.NamedTemporaryFile(mode="w", dir=settings.parent, delete=False) as f:
-                f.write(switch_args[1] + "\n")
-            os.replace(f.name, settings)
-            print("auto-switch", switch_args[1])
-        else:
-            parser.error("use codexfullpool auto-switch true or codexfullpool auto-switch false")
-        sys.exit()
-    if saved not in ("true", "false"):
-        parser.error("invalid saved auto-switch setting")
-    args.auto_switch = saved == "true"
-    args.account = int(words.pop(0)) if words and words[0] in ("1", "2", "3") else None
-
-    def account_list(word):
-        parts = word.split(",")
-        if len(parts) > 1 and all(part in ("1", "2", "3") for part in parts):
-            return ",".join(sorted(set(parts)))
-        return None
-
-    # An account list such as 1,2 keeps the pool on those accounts only. It can
-    # come first (codexfullpool 1,2 resume) or after resume (codexfullpool resume 1,2).
-    args.accounts = None
-    if args.account is None and words and account_list(words[0]):
-        args.accounts = account_list(words.pop(0))
-    if words[:1] == ["resume"]:
-        found = [word for word in words[1:] if account_list(word)]
-        if len(found) + bool(args.accounts) > 1:
-            parser.error("give one account list, such as 1,2")
-        if found:
-            words.remove(found[0])
-            args.accounts = account_list(found[0])
-    if args.accounts:
-        allowed = [int(n) for n in args.accounts.split(",")]
-        if args.account and args.account not in allowed:
-            parser.error(f"account {args.account} is not in the account list {args.accounts}")
-        POOL = [PROFILES[n - 1] for n in allowed]
-        if words == ["--status"]:
-            args.status = True
-            words.clear()
-    if words[:1] == ["login"]:
-        if args.account is None:
-            parser.error("choose the login profile with codexfullpool 1, 2, or 3 login")
-        home = PROFILES[args.account - 1]
-        home.mkdir(mode=0o700, exist_ok=True)
-        os.execvpe("codex", ["codex", *words], {**os.environ, "CODEX_HOME": str(home)})
-    if args.resume:
-        words[:0] = ["resume", args.resume]
-    try:
-        asyncio.run(run(args))
+        sys.exit(main(sys.argv[1:]))
     except KeyboardInterrupt:
-        pass
+        print(file=sys.stderr)
+        info("Stopped.")
+        sys.exit(130)

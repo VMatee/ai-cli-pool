@@ -1,54 +1,104 @@
-# codexfullpool
+# codexfullpool: Codex on several accounts
 
-Run `codexfullpool` from the directory where you want Codex to work. It opens the interactive Codex terminal in `--yolo` mode, with unrestricted filesystem access and no approval prompts. Auto-switch is enabled by default.
+Install, login and all commands: see the [first page](../README.md). This page has the details.
 
-## Terminal commands
+## Switching
 
-| Command | What it does |
-|---|---|
-| `codexfullpool` | Starts with the eligible account that has the most five-hour quota available. |
-| `codexfullpool "Review the changes in this directory"` | Starts a session with an initial prompt. |
-| `codexfullpool 1`, `codexfullpool 2`, `codexfullpool 3` | Forces the starting account. The auto-switch preference still applies afterward. |
-| `codexfullpool --status` | Checks quota and identifies profiles that share a login. |
-| `codexfullpool resume` | Lists saved, unarchived sessions from the pool and configured profiles in the current directory, newest first. Type search text to filter, a row number to open, or `q` to quit. |
-| `codexfullpool resume --all` | Lists sessions across all directories and configured profiles. |
-| `codexfullpool 2 resume` | Opens the same combined picker and uses account 2 to continue the selected session. It can still switch to any account afterward. |
-| `codexfullpool 1,2 resume` | Opens the combined picker and keeps the pool on accounts 1 and 2. It starts with whichever has more quota, switches only between them, and waits for one of them instead of using account 3. `codexfullpool resume 1,2` does the same. |
-| `codexfullpool 1,2` | Starts a new session limited to accounts 1 and 2. Any list works, such as `1,3` or `2,3`, and with `resume --all`, `resume --last` or `--status`. |
-| `codexfullpool resume --last` | Resumes the most recent matching session in the pool history for the current directory. |
-| `codexfullpool resume SESSION_ID` | Opens a known session ID in pool history. For sessions stored under an individual account, use the combined picker. |
-| `codexfullpool auto-switch` | Prints the saved preference. |
-| `codexfullpool auto-switch true` | Enables automatic handoff for future launches. |
-| `codexfullpool auto-switch false` | Asks what to do when quota is exhausted. |
-| `codexfullpool update` | Gets the latest version now. This also happens at every start. |
+| | Automatic | `manual` | `fix 1` |
+|---|---|---|---|
+| Starts on | the account with the most quota left | the same | account 1 |
+| At 95%, when an answer is finished | moves to an account with more left | stays | stays |
+| At the real limit | moves by itself | asks you | moves by itself |
 
-## Account setup
+At a limit Codex stays open and only the account behind it changes. You see it in the conversation:
 
-Sign in to each profile with its intended ChatGPT account, then check the pool.
-
-```bash
-codexfullpool 1 login
-codexfullpool 2 login
-codexfullpool 3 login
-codexfullpool --status
+```
+■ acct1 reached its usage limit.
+■ Continuing on acct2 (70% left).
 ```
 
-Use `codexfullpool 2 login status` or `codexfullpool 3 login status` to check a specific profile.
+Codex then gets a message to check where the work stands and to go on from there.
 
-Profiles sharing a login count once during automatic selection.
+If all accounts are used up:
 
-## What happens at the limit
+```
+■ All accounts are used up. Standing by until 18:40 (acct2), then this continues by itself. Keep this window open.
+```
 
-When Codex reports a usage-limit error, automatic mode selects another eligible account and sends a continuation prompt in the same thread. Automatic retries keep the selected model and do not request credits from an admin. If all accounts are exhausted during a session, the launcher checks every configured account once per minute and resumes when any eligible account has quota again. In manual mode, choose **Switch** when another account is available, **Wait** to check the current account every minute, or **Stop** to leave the session idle. Keep the terminal open while waiting.
+To use another account earlier, log it in and type `codexfullpool switch 3` in a second terminal.
 
-With an account list such as `codexfullpool 1,2 resume`, the start, every switch and the once-per-minute check use only the listed accounts. The launcher prints `Pool limited to account 1, account 2` at start. The picker still shows sessions saved under account 3's history; opening one continues it with accounts 1 and 2. The `resume` command printed at exit keeps the list.
+An account whose login no longer works is skipped too, until you run `codexfullpool login` for it.
 
-## How it is installed
+## While Codex is running
 
-To install, see [INSTALL.md](INSTALL.md). The command at `~/.local/bin/codexfullpool` links to [codexfullpool](./codexfullpool), which gets the latest version from GitHub ([details](../README.md#updates-are-automatic)) and starts [codexfullpool.py](./codexfullpool.py). Its Python environment is at `~/.local/share/codexfullpool-venv`. The pool uses `~/.codexfullpool` for new sessions and saves the switch preference in `~/.codexfullpool/auto-switch`. Sessions selected through the combined picker use their original profile's history.
+Use a second terminal for `codexfullpool status`, `codexfullpool switch` and `codexfullpool log`.
+If several windows are open, `switch` shows them and you choose one.
 
-Verified with Codex CLI 0.174.0: live quota lookup, duplicate-login detection, saved preferences, and opening the Codex terminal from an account 2 history entry. The remaining end-to-end check is to use two distinct signed-in accounts and verify that a real quota-limit event continues the interrupted task in the same thread. The manual switch-or-wait prompt also needs a live quota-limit test.
+## Conversations
 
-When the pool terminal closes, use the final `codexfullpool resume` command printed by the launcher. Its temporary socket exists only while the launcher is running.
+New conversations are kept in `~/.codexfullpool`, so every account can go on with every conversation.
+`resume` also shows the ones you made earlier with plain `codex`.
 
-Run the launcher as your normal user. New sessions use `--yolo`. Resume uses the saved task permissions because Codex rejects permission overrides when reconnecting to a remote task.
+```bash
+codexfullpool resume            # choose from the list of this folder; type a word to filter it
+codexfullpool resume --all      # the same, from all folders
+codexfullpool resume <id>       # open one, from any folder (the id is shown when you close Codex)
+codexfullpool continue          # the last one in this folder
+```
+
+## Accounts
+
+`codexfullpool login 3` makes account 3 if it is new and logs it in. Account 1 is the login of plain
+`codex` (`~/.codex`), the others are in `~/.codex-account2`, `~/.codex-account3`, …
+
+**Another login for an account:** `codexfullpool login 1` again. Your conversations stay. If the
+browser is signed in to another ChatGPT account, open the link in a private window.
+
+**No browser on this PC** (for example over SSH): `codexfullpool login 1 --device-auth`.
+
+**Rules it always keeps:**
+
+- Never an API key, only ChatGPT logins.
+- Two accounts with the same login share one quota, so only one of them is used. `login` and
+  `doctor` tell you.
+
+## Good to know
+
+- It uses your normal Codex settings (`~/.codex/config.toml`), unless `~/.codexfullpool/config.toml` is a
+  file of its own.
+- Reading the quota with `status` costs no quota.
+- `codexfullpool` was tested with Codex 0.179.0 to 0.180.0. It uses a part of Codex that can change in a
+  newer version. If something stops working after `codex update`, run `codexfullpool doctor`.
+
+## More commands
+
+| | |
+|---|---|
+| `codexfullpool fix 1` | start on account 1 and stay there until its real limit |
+| `codexfullpool "fix the login page"` | start with a first message |
+| `codexfullpool -m gpt-6.3-astra` | options that it doesn't know go to Codex |
+
+## If something is wrong
+
+| Problem | What to do |
+|---|---|
+| Anything | `codexfullpool doctor` shows the problem and the command that repairs it |
+| It did not switch | `codexfullpool log 50` shows what happened |
+| "logged out" or "could not read the quota" | `codexfullpool login 1` |
+
+## How it works
+
+1. It starts Codex's own server without a login of its own, and Codex's normal screen, and passes the messages
+   between the two.
+2. It gives the server the login of the chosen account. When a turn ends with a usage limit, it gives
+   the server the login of the next account and sends "continue" to the same conversation.
+3. The logins stay in the folders of the accounts. It renews them when they get old, as Codex does.
+
+| File | What it is |
+|---|---|
+| `codexfullpool` | the command: gets the latest version, then starts the program |
+| `codexfullpool.py` | the program |
+| `vendor/` | the Python package `websockets`, so that nothing has to be installed |
+| `config/config.toml` | the Codex settings for a new account |
+
+Needs Linux (or macOS, not tested), `git`, Python 3.9 or newer and Codex 0.179.0 or newer.

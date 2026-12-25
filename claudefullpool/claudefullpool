@@ -1,0 +1,1031 @@
+#!/usr/bin/env bash
+# claudefullpool — Claude Code on several subscription accounts.
+#
+# Starts Claude on the account with the most 5-hour quota left. When that account
+# hits its usage limit, the same conversation continues on the next best account.
+# Never uses an API key. Run "claudefullpool help" for the commands.
+
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+CLAUDEFULLPOOL_HOME=$(dirname "$SELF")      # never from the environment: another copy may have started this shell
+export CLAUDEFULLPOOL_HOME
+# shellcheck source=lib/common.sh
+. "$CLAUDEFULLPOOL_HOME/lib/common.sh"
+
+CLAUDE_BIN="${CLAUDEFULLPOOL_CLAUDE_BIN:-$(command -v claude 2>/dev/null)}"
+MANUAL=0 ASK_CHOICE=""                      # "claudefullpool manual": ask at a limit
+FIX_ARG="" FIX_ACCT=""                      # "claudefullpool fix 1": start on this account, stay until its real limit
+GROUP_ARG="" GROUP_TXT=""                   # "claudefullpool 1,2": only these accounts
+CLONE="$(dirname "$SELF")/.."               # the clone of https://github.com/VMatee/ai-cli-pool
+INSTALL="curl -fsSL https://raw.githubusercontent.com/VMatee/ai-cli-pool/main/install.sh | bash"
+
+if [ -t 1 ]; then
+  B=$'\e[1m' D=$'\e[2m' RED=$'\e[31m' GRN=$'\e[32m' YEL=$'\e[33m' CYN=$'\e[36m' N=$'\e[0m'
+else
+  B="" D="" RED="" GRN="" YEL="" CYN="" N=""
+fi
+OK="${GRN}✓${N}" BAD="${RED}✗${N}" WRN="${YEL}!${N}"
+
+say()  { printf '%s\n' "$*"; }
+info() { printf '%s[claudefullpool]%s %s\n' "$CYN" "$N" "$*" >&2; }
+warn() { printf '%s[claudefullpool]%s %s%s%s\n' "$CYN" "$N" "$YEL" "$*" "$N" >&2; }
+die()  { printf '%s[claudefullpool]%s %s%s%s\n' "$CYN" "$N" "$RED" "$*" "$N" >&2; exit 1; }
+
+need_terminal() {         # login screens need a real terminal, not Claude's "!" shell
+  if [ -n "${CLAUDECODE:-}" ] || [ ! -t 0 ]; then
+    die "Run this in a normal terminal window (not inside Claude):  claudefullpool $*"
+  fi
+}
+
+short() { printf '%s\n' "${1#acct}"; }      # acct2 -> 2, as the user types it
+
+cmd_help() {
+  cat <<EOF
+${B}claudefullpool${N} — Claude Code on several accounts, in yolo mode (full permission, no questions)
+
+${B}Log in${N}   ${D}— once for each account${N}
+  claudefullpool login 1          log in account 1   (login 2, login 3, … the same way)
+
+${B}Start${N}    ${D}— in your project folder${N}
+  claudefullpool                  use the account with the most quota left; switch by itself at a limit
+  claudefullpool 1,2              use only accounts 1 and 2
+  claudefullpool 1                use only account 1
+  claudefullpool manual           ask me before switching        ${D}(also: claudefullpool 1,2 manual)${N}
+  claudefullpool resume           choose an old conversation     ${D}(also: claudefullpool 1,2 resume)${N}
+  claudefullpool continue         open the last conversation in this folder
+
+  When all accounts are used up, it stands by until one resets and then continues by itself.
+
+${B}While it runs${N}   ${D}— in a second terminal, or inside Claude with ! in front${N}
+  claudefullpool status           quota of every account
+  claudefullpool switch           move the open conversation to another account now   ${D}(switch 2 = to account 2)${N}
+
+${B}More${N}
+  claudefullpool update           get the latest version now     ${D}(also done at every start)${N}
+  claudefullpool doctor           check that everything works
+  claudefullpool log              what happened: starts, limits, switches
+  claudefullpool uninstall        remove the command and hooks   ${D}(logins and conversations stay)${N}
+
+Settings: $(pretty_path "$CONF_FILE")
+Guide: https://github.com/VMatee/ai-cli-pool
+EOF
+}
+
+# ============================== updates ==============================
+
+self_update() {           # get the latest version from GitHub, then start again on it
+  if [ -n "${POOL_UPDATED:-}" ]; then unset POOL_UPDATED; return 0; fi      # just updated
+  [ -z "${POOL_NO_UPDATE:-}" ] || return 0
+  [ -z "${CLAUDECODE:-}" ] || return 0                                      # not from inside Claude
+  if [ ! -x "$CLONE/update.sh" ]; then warn "This copy can't update itself. Install it with:  $INSTALL"; return 0; fi
+  "$CLONE/update.sh"
+  [ $? -eq 10 ] || return 0
+  POOL_UPDATED=1 exec "$SELF" "$@"
+}
+
+cmd_update() {
+  local rc
+  [ -x "$CLONE/update.sh" ] || die "This copy can't update itself. Install it with:  $INSTALL"
+  "$CLONE/update.sh"; rc=$?
+  [ "$rc" -eq 0 ] && say "Already the latest version ($(git -C "$CLONE" log -1 --format='%h, %cs'))"
+  [ "$rc" -ne 1 ]
+}
+
+# ============================== running Claude ==============================
+
+clean_env() {             # subscription logins only, and no leftovers from another Claude session
+  local v
+  for v in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_BASE_URL \
+           CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY; do
+    if [ -n "${!v}" ]; then warn "Ignoring $v — claudefullpool only uses the accounts' subscription logins."; unset "$v"; fi
+  done
+  for v in CLAUDECODE CLAUDE_PID CLAUDE_CODE_SESSION_ID CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_CHILD_NOTES_DIR \
+           CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_CODE_SESSION_ATTENDED \
+           CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_EXECPATH CLAUDE_CONFIG_DIR CLAUDEFULLPOOL_ACCOUNT; do
+    unset "$v"
+  done
+}
+
+has_flag() {              # flag args... -> is the flag present?
+  local f=$1 a
+  shift
+  for a in "$@"; do
+    if [ "$a" = "$f" ] || [[ "$a" == "$f="* ]]; then return 0; fi
+  done
+  return 1
+}
+
+filter_args() {           # KEEP = the user's options minus the first prompt and old session choices
+  KEEP=()
+  local -a a=("$@")
+  local i=0 n=${#a[@]} x
+  while [ "$i" -lt "$n" ]; do
+    x=${a[$i]}
+    case "$x" in
+      -c|--continue|--fork-session) ;;
+      -r|--resume|--session-id|--from-pr)
+        if [ $((i + 1)) -lt "$n" ] && [[ "${a[$((i + 1))]}" != -* ]]; then i=$((i + 1)); fi ;;
+      --resume=*|--session-id=*|--from-pr=*) ;;
+      --) break ;;
+      --add-dir|--mcp-config|--allowedTools|--allowed-tools|--disallowedTools|--disallowed-tools|--betas|--tools)
+        KEEP+=("$x")
+        while [ $((i + 1)) -lt "$n" ] && [[ "${a[$((i + 1))]}" != -* ]]; do i=$((i + 1)); KEEP+=("${a[$i]}"); done ;;
+      --model|--effort|--agent|--agents|--settings|--append-system-prompt|--system-prompt|--fallback-model|\
+      --permission-mode|--name|-n|--output-format|--input-format|--max-turns|--setting-sources|--plugin-dir|--debug-file)
+        KEEP+=("$x")
+        if [ $((i + 1)) -lt "$n" ]; then i=$((i + 1)); KEEP+=("${a[$i]}"); fi ;;
+      -*) KEEP+=("$x") ;;
+      *) ;;                                   # the first prompt — not sent again
+    esac
+    i=$((i + 1))
+  done
+}
+
+restore_terminal() {      # only needed if Claude had to be killed hard
+  [ -t 0 ] && stty sane 2>/dev/null
+  [ -t 1 ] && printf '\e[?25h\e[?2004l\e[?1004l\e[?1000l\e[?1002l\e[?1003l\e[?1006l\e[<u\r\n'
+  return 0
+}
+
+hooks_ok() {              # config folder -> status bar + all hooks point at this claudefullpool, and yolo asks nothing
+  jq -e --arg home "$POOL_HOME/hooks/" --arg yolo "$YOLO" '
+    def has($ev): any((.hooks[$ev] // [])[] | (.hooks // [])[]; (.command // "") | contains($home));
+    ((.statusLine.command // "") | contains($home)) and has("Stop") and has("StopFailure") and has("SessionStart")
+    and ($yolo != "1" or .skipDangerousModePermissionPrompt == true)
+  ' "$1/settings.json" >/dev/null 2>&1
+}
+
+yolo_problem() {          # why Claude would refuse yolo mode on this PC (nothing = it works)
+  local f
+  if [ "$EUID" -eq 0 ]; then echo "Claude Code does not allow it for root — use a normal user"; return 0; fi
+  for f in /etc/claude-code/managed-settings.json /etc/claude-code/managed-settings.d/*.json "${ACC_DIRS[@]/%//settings.json}"; do
+    if jq -e '.permissions.disableBypassPermissionsMode == "disable"' "$f" >/dev/null 2>&1; then echo "forbidden in $(pretty_path "$f")"; return 0; fi
+  done
+}
+
+hooks_ok_everywhere() {
+  local i
+  for i in "${!ACC_DIRS[@]}"; do
+    if [ -d "${ACC_DIRS[$i]}" ] && ! hooks_ok "${ACC_DIRS[$i]}"; then return 1; fi
+  done
+  return 0
+}
+
+with_pick_lock() {        # run a command while holding the pick lock (two terminals starting together)
+  exec 9>"$STATE_DIR/pick.lock"
+  flock -w 10 9 2>/dev/null
+  "$@"
+  flock -u 9 2>/dev/null
+  exec 9>&-
+}
+
+pick_and_claim() { pick_account "$1"; [ -z "$PICK" ] || claim_account "$PICK"; }
+
+run_claude() {            # account args...
+  local acct=$1 dir rc f
+  shift
+  dir=$(account_dir "$acct")
+  read_usage "$acct"
+  info "Starting Claude on ${B}$acct${N} — 5h left $(five_left)%  ${D}[$CLAUDEFULLPOOL_MODE]${N}"
+  log_event "START  $acct  ($CLAUDEFULLPOOL_MODE)  run=$CLAUDEFULLPOOL_RUN_ID  folder=$(pretty_path "$PWD")"
+  seed_trust "$acct" "$PWD"
+  trap ':' INT                                # Ctrl+C belongs to Claude while it runs
+  if is_default_dir "$dir"; then
+    env -u CLAUDE_CONFIG_DIR CLAUDEFULLPOOL_ACCOUNT="$acct" "$CLAUDE_BIN" "$@"
+  else
+    CLAUDE_CONFIG_DIR="$dir" CLAUDEFULLPOOL_ACCOUNT="$acct" "$CLAUDE_BIN" "$@"
+  fi
+  rc=$?
+  trap - INT
+  [ "$rc" -ge 128 ] && restore_terminal
+  f="$STATE_DIR/runs/$CLAUDEFULLPOOL_RUN_ID.json"
+  LAST_SID=$(jq -r '.session_id // empty' "$f" 2>/dev/null)
+  rm -f "$f"
+  log_event "EXIT   $acct  run=$CLAUDEFULLPOOL_RUN_ID  code=$rc"
+  return "$rc"
+}
+
+problem_text() {          # account reason -> what happened, for the user
+  local lu
+  case "$2" in
+    limit)     lu=$(limited_until "$1"); echo "$1 reached its usage limit${lu:+ (free again about $(fmt_time "$lu"))}" ;;
+    login)     echo "$1 is logged out. Log it in again later: claudefullpool login $(short "$1")" ;;
+    proactive) echo "$1 is almost used up" ;;
+    *)         echo "Leaving $1, as you asked" ;;
+  esac
+}
+
+line() { say "${B}────────────────────────────────────────────────────────────${N}"; }
+
+announce_switch() {       # from reason exclude [to]
+  local to=${4:-}
+  if [ -z "$to" ]; then pick_account "$3"; to=$PICK; fi
+  say ""
+  line
+  say " $(problem_text "$1" "$2")."
+  if [ -n "$to" ]; then
+    read_usage "$to"
+    say " Continuing the same conversation on ${B}$to${N} ($(five_left)% left)."
+  fi
+  line
+  [ -n "$to" ]
+}
+
+countdown() {             # seconds conversation -> fails if the user pressed Ctrl+C
+  local s=${1:-0} sid=$2
+  STOPPED=0
+  trap 'STOPPED=1' INT
+  while [ "$s" -gt 0 ] && [ "$STOPPED" = 0 ]; do
+    printf '\r Starting in %ss — press Ctrl+C to stop here. ' "$s"
+    sleep 1
+    s=$((s - 1))
+  done
+  trap - INT
+  [ "${1:-0}" -gt 0 ] && printf '\r%64s\r' ''
+  [ "$STOPPED" = 0 ] || { say ""; stopped "$sid"; return 1; }
+}
+
+stopped() { info "Stopped.${1:+ Open this conversation again:  $(resume_hint "$1")}"; }
+
+save_run() {              # conversation account waiting(true|false) — "claudefullpool status" and "switch" read this
+  local f="$STATE_DIR/runs/$CLAUDEFULLPOOL_RUN_ID.json"
+  jq -n --arg sid "$1" --arg acct "$2" --arg cwd "$PWD" --arg mode "$CLAUDEFULLPOOL_MODE" --argjson lp "$$" --argjson w "$3" --argjson at "$EPOCHSECONDS" \
+    --arg only "$CLAUDEFULLPOOL_ONLY" '{session_id: $sid, account: $acct, cwd: $cwd, mode: $mode, only: $only, launcher_pid: $lp, waiting: $w, started: $at}' \
+    > "$f.tmp.$$" && mv -f "$f.tmp.$$" "$f"
+}
+
+next_free() {             # [account] -> PICK = an account that can be used now, or PICK_WAIT_UNTIL = when
+  if [ -z "$1" ]; then with_pick_lock pick_and_claim; return 0; fi
+  PICK="" PICK_WAIT_UNTIL=""
+  [ -z "$(account_problem "$1")" ] || return 0
+  account_free_at "$1"
+  if [ -n "$FREE_AT" ]; then PICK_WAIT_UNTIL=$FREE_AT; else PICK=$1; fi
+}
+
+stand_by() {              # [account] [conversation] — wait until an account (or only this one) can be used: PICK
+  local only=$1 sid=$2 told="" waited=0 what until out a hf="$STATE_DIR/handoff/$CLAUDEFULLPOOL_RUN_ID.json"
+  until=$([ -n "$sid" ] && echo "continues" || echo "starts")
+  STOPPED=0
+  trap 'STOPPED=1' INT
+  while :; do
+    next_free "$only"
+    [ -z "$PICK" ] || break
+    if [ "${PICK_WAIT_UNTIL:-none}" != "$told" ]; then
+      told=${PICK_WAIT_UNTIL:-none} what="All accounts are" out=""
+      if [ -n "$only" ]; then what="$only is"; elif [ -n "$CLAUDEFULLPOOL_ONLY" ] && [[ "$CLAUDEFULLPOOL_ONLY" != *" "* ]]; then what="$CLAUDEFULLPOOL_ONLY is"; fi
+      for a in ${only:-"${ACC_NAMES[@]}"}; do
+        in_group "$a" && [ -f "$STATE_DIR/limited/$a" ] && [ "$(limited_reason "$a")" = login ] && out=$a
+      done
+      printf '\r%50s\r' ''
+      if [ -n "$PICK_WAIT_UNTIL" ]; then
+        info "$what used up. Standing by until about ${B}$(fmt_time "$PICK_WAIT_UNTIL")${N}, then this $until by itself — Ctrl+C to quit."
+        log_event "WAIT   until about $(fmt_time "$PICK_WAIT_UNTIL")  run=$CLAUDEFULLPOOL_RUN_ID"
+      else
+        info "No account can be used right now. Checking again and again; then this $until by itself — Ctrl+C to quit."
+        log_event "WAIT   no account can be used right now  run=$CLAUDEFULLPOOL_RUN_ID"
+      fi
+      [ -z "$out" ] || warn "$out is logged out. Log it in again in another terminal: claudefullpool login $(short "$out")"
+      [ -z "$sid" ] || save_run "$sid" "${LAST_ACCT:-}" true
+    fi
+    waited=0
+    while [ "$STOPPED" = 0 ] && [ ! -f "$hf" ] && [ "$waited" -lt "$WAIT_POLL" ] && [ "$EPOCHSECONDS" -lt "${PICK_WAIT_UNTIL:-9999999999}" ]; do
+      if [ -t 1 ] && [ -n "$PICK_WAIT_UNTIL" ]; then printf '\r  standing by… %s to go   ' "$(fmt_dur $((PICK_WAIT_UNTIL - EPOCHSECONDS)))"; fi
+      sleep 1
+      waited=$((waited + 1))
+    done
+    if [ -f "$hf" ]; then                     # "claudefullpool switch" while standing by
+      PICK=$(jq -r '.to // empty' "$hf"); rm -f "$hf"
+      [ -z "$PICK" ] || break
+    fi
+    [ "$STOPPED" = 0 ] || break
+  done
+  trap - INT
+  [ ! -t 1 ] || printf '\r%50s\r' ''
+  rm -f "$STATE_DIR/runs/$CLAUDEFULLPOOL_RUN_ID.json"
+  if [ "$STOPPED" = 1 ]; then stopped "$sid"; return 1; fi
+  log_event "RESET  $PICK can be used again  run=$CLAUDEFULLPOOL_RUN_ID"
+  info "$PICK can be used again."
+}
+
+is_group() {              # "1", "1,2", "work,2" — account numbers or names?
+  [[ "$1" =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] || [[ "$1" =~ ^[A-Za-z0-9_-]+(,[A-Za-z0-9_-]+)+$ ]] || account_dir "$1" >/dev/null
+}
+
+known_account() {         # name -> stops with a clear message if it does not exist
+  account_dir "$1" >/dev/null || die "$1 is not set up yet. Log it in with:  claudefullpool login $(short "$1")"
+}
+
+set_group() {             # "1,2" -> only acct1 and acct2 take part in this run
+  local item a list="" names=""
+  local -a items
+  IFS=',' read -r -a items <<<"$1"
+  for item in "${items[@]}"; do
+    a=$(acct_name "$item")
+    known_account "$a"
+    [[ " $list " == *" $a "* ]] && continue
+    list="${list:+$list }$a"
+    names="${names:+$names+}$a"
+  done
+  export CLAUDEFULLPOOL_ONLY="$list"
+  GROUP_ARG=$1 GROUP_TXT=$names
+}
+
+resume_hint() {           # conversation -> the command that opens it again the same way
+  local c="claudefullpool"
+  [ -n "$GROUP_ARG" ] && c+=" $GROUP_ARG"
+  [ -n "$FIX_ARG" ] && c+=" fix $FIX_ARG"
+  [ "$MANUAL" = 1 ] && c+=" manual"
+  printf '%s resume %s\n' "$c" "$1"
+}
+
+flush_input() {           # drop keys typed while Claude was closing, so they are not taken as the answer
+  while read -r -t 0.05 -n 1000 _ 2>/dev/null; do :; done
+}
+
+ask_what_to_do() {        # from reason conversation -> ASK_CHOICE = switch | wait | stop   (claudefullpool manual)
+  local from=$1 reason=$2 sid=$3 lu next ans n=0 wait="until $1 resets"
+  local -a choices=()
+  lu=$(limited_until "$from")
+  if [ "$reason" = login ]; then wait="until you have logged it in again (claudefullpool login $(short "$from"))"
+  elif [ -n "$lu" ]; then wait+=" (about $(fmt_time "$lu"))"; fi
+  pick_account "$from"
+  next=$PICK
+  say ""
+  line
+  say " ${RED}$from $([ "$reason" = login ] && echo "is logged out" || echo "is used up")${N}. What do you want to do?"
+  if [ -n "$next" ]; then
+    read_usage "$next"
+    choices+=(switch); n=$((n + 1)); say "   ${B}$n. Switch${N}  Continue on $next ($(five_left)% left).   ${D}← Enter${N}"
+  fi
+  choices+=(wait); n=$((n + 1)); say "   ${B}$n. Wait${N}    Stand by $wait, then continue.$([ -n "$next" ] || echo "   ${D}← Enter${N}")"
+  choices+=(stop); n=$((n + 1)); say "   ${B}$n. Stop${N}    Do nothing. You can open the conversation again later."
+  line
+  [ -t 0 ] && flush_input
+  ASK_CHOICE=""
+  while [ -z "$ASK_CHOICE" ]; do
+    printf ' Your choice [1-%s]: ' "$n"
+    if ! read -r ans; then ans=stop; echo; fi
+    case "${ans,,}" in
+      "")          ASK_CHOICE=${choices[0]} ;;
+      s|switch|y)  [ -n "$next" ] && ASK_CHOICE=switch ;;
+      w|wait)      ASK_CHOICE=wait ;;
+      q|n|stop)    ASK_CHOICE=stop ;;
+      [1-9])       ASK_CHOICE=${choices[$((ans - 1))]:-} ;;
+    esac
+  done
+  log_event "ASK    $from: $reason — you chose: $ASK_CHOICE"
+}
+
+run_cleanup() {
+  rm -f "$STATE_DIR/runs/$CLAUDEFULLPOOL_RUN_ID.json" "$STATE_DIR/handoff/$CLAUDEFULLPOOL_RUN_ID.json" 2>/dev/null
+  rm -f "$STATE_DIR"/claims/*."$$" 2>/dev/null
+  return 0
+}
+
+conversation_folder() {   # conversation -> the folder it belongs to (Claude finds it only from there)
+  local f
+  [[ "$1" =~ ^[0-9a-fA-F-]{36}$ ]] || return 1
+  f=$(compgen -G "$SHARED_HOME/projects/*/$1.jsonl" | head -n 1)
+  [ -n "$f" ] && jq -rn 'first(inputs | .cwd | strings)' "$f" 2>/dev/null
+}
+
+check_accounts() {        # stop if none of the chosen accounts can be used; say which ones can't
+  local a p usable=0 login=""
+  [ ${#ACC_NAMES[@]} -gt 0 ] || login=acct1
+  for a in "${ACC_NAMES[@]}"; do
+    in_group "$a" || continue
+    p=$(account_problem "$a")
+    if [ -z "$p" ]; then usable=$((usable + 1)); continue; fi
+    case "$p" in "not logged in"|"folder missing") login=${login:-$a}; p="not logged in — log it in with: claudefullpool login $(short "$a")" ;; esac
+    if [ -n "$GROUP_ARG" ] || [[ "$p" != "not logged in"* ]]; then warn "$a: $p"; fi
+  done
+  [ "$usable" -eq 0 ] || return 0
+  [ -z "$login" ] || die "No account is logged in yet. Log in with:  claudefullpool login $(short "$login")"
+  die "No account can be used. Check them with:  claudefullpool doctor"
+}
+
+cmd_run() {               # claude-args...
+  local -a user_args=("$@") args=()
+  local acct="" to="$FIX_ACCT" resume_sid="" reason="" from="" exclude="" rc=0 hf problem folder
+
+  if [ -n "${CLAUDECODE:-}" ] && ! has_flag -p "${user_args[@]}" && ! has_flag --print "${user_args[@]}"; then
+    die "Start claudefullpool from a normal terminal window, not inside Claude. (Inside Claude you can use:  ! claudefullpool status  /  log  /  switch)"
+  fi
+  [ -n "$CLAUDE_BIN" ] && [ -x "$CLAUDE_BIN" ] || die "Claude Code is not installed. Install everything with:  $INSTALL"
+  check_accounts
+  if [ "$YOLO" = 1 ]; then
+    problem=$(yolo_problem)
+    [ -z "$problem" ] || [ "$EUID" -ne 0 ] || die "Yolo mode does not work here: $problem. (Or set YOLO=0 in $(pretty_path "$CONF_FILE").)"
+    [ -z "$problem" ] || warn "Yolo mode does not work here: $problem"
+  fi
+  clean_env
+  hooks_ok_everywhere || warn "Some accounts are missing the claudefullpool hooks — run: claudefullpool setup"
+  mkdir -p "$STATE_DIR"/{handoff,runs,usage,limited,claims}
+
+  export CLAUDEFULLPOOL_RUN_ID
+  CLAUDEFULLPOOL_RUN_ID="$(date +%Y%m%d-%H%M%S)-$$"
+  export CLAUDEFULLPOOL_LAUNCHER_PID=$$
+  export CLAUDEFULLPOOL_MODE="auto"
+  [ -z "$FIX_ACCT" ] || CLAUDEFULLPOOL_MODE="fixed"
+  [ "$MANUAL" = 0 ] || CLAUDEFULLPOOL_MODE="manual"
+  [ -n "$GROUP_TXT" ] && CLAUDEFULLPOOL_MODE+=" · $GROUP_TXT"
+  if has_flag -p "${user_args[@]}" || has_flag --print "${user_args[@]}"; then export CLAUDEFULLPOOL_PRINT_MODE=1; fi
+  trap run_cleanup EXIT
+
+  if [ "${user_args[0]:-}" = --resume ] && folder=$(conversation_folder "${user_args[1]:-}") && [ -d "$folder" ] \
+     && [ "$(norm_path "$folder")" != "$(norm_path "$PWD")" ]; then
+    cd "$folder" && info "This conversation belongs to $(pretty_path "$folder"), so it opens there."
+  fi
+  if [ "$(norm_path "$PWD")" = "$(norm_path "$HOME")" ] && [ -z "${CLAUDEFULLPOOL_PRINT_MODE:-}" ]; then
+    warn "This is your home folder. Claude asks \"Trust this folder?\" here at every start, so an automatic switch would wait for you. Better start in a project folder."
+  fi
+
+  while :; do
+    # 1) choose the account
+    if [ -n "$to" ]; then
+      acct=$to; to=""
+      problem=$(account_problem "$acct")
+      [ -z "$problem" ] || die "$acct can't be used: $problem"
+      account_free_at "$acct"
+      [ -z "$FREE_AT" ] || warn "$acct is used up until about $(fmt_time "$FREE_AT") — starting it anyway, as you asked."
+      claim_account "$acct"
+    else
+      with_pick_lock pick_and_claim "$exclude"
+      [ -n "$PICK" ] || stand_by "" "$resume_sid" >&2 || return 130
+      acct=$PICK
+    fi
+    exclude=""
+
+    # 2) build the claude command line
+    if [ -z "$resume_sid" ]; then
+      args=("${user_args[@]}")
+    else
+      filter_args "${user_args[@]}"
+      args=("${KEEP[@]}" --resume "$resume_sid")
+      case "$reason" in limit|login) args+=("$CONTINUE_PROMPT") ;; esac
+    fi
+    if [ "$YOLO" = 1 ] && ! has_flag --dangerously-skip-permissions "${args[@]}" && ! has_flag --permission-mode "${args[@]}"; then
+      args=(--dangerously-skip-permissions "${args[@]}")
+    fi
+
+    # 3) run Claude
+    LAST_ACCT=$acct
+    run_claude "$acct" "${args[@]}"
+    rc=$?
+
+    # 4) a hook asked to move the conversation? then loop, otherwise we are done
+    hf="$STATE_DIR/handoff/$CLAUDEFULLPOOL_RUN_ID.json"
+    if [ ! -f "$hf" ]; then
+      if [ -z "${CLAUDEFULLPOOL_PRINT_MODE:-}" ] && [ -n "$(conversation_folder "$LAST_SID")" ]; then
+        info "Open this conversation again:  ${B}$(resume_hint "$LAST_SID")${N}"
+      fi
+      return "$rc"
+    fi
+    IFS='|' read -r resume_sid reason from to < <(jq -r '[.session_id, .reason, .from, .to] | map(. // "") | join("|")' "$hf")
+    rm -f "$hf"
+    if [ -z "$resume_sid" ]; then warn "A switch was requested, but no conversation id was recorded."; return "$rc"; fi
+    case "$reason" in
+      limit|login)
+        if [ "$MANUAL" = 1 ]; then
+          ask_what_to_do "$from" "$reason" "$resume_sid" >&2
+          case "$ASK_CHOICE" in
+            stop) stopped "$resume_sid"; return 0 ;;
+            wait) stand_by "$from" "$resume_sid" >&2 || return 130
+                  to=$PICK ;;
+          esac
+          continue
+        fi ;;
+      *) exclude=$from ;;
+    esac
+    if announce_switch "$from" "$reason" "$exclude" "$to" >&2; then
+      countdown "$SWITCH_COUNTDOWN" "$resume_sid" >&2 || return 130
+    fi
+  done
+}
+
+cmd_switch() {            # [account] [session] — move a running conversation to another account now
+  local to="" run="" x f lp sid acct cwd only waiting cpid r
+  for x in "$@"; do
+    if [[ "$x" =~ ^[0-9]{8}-[0-9]+-[0-9]+$ ]]; then run=$x; else to=$(acct_name "$x"); fi
+  done
+  if [ -n "$to" ]; then
+    known_account "$to"
+    x=$(account_problem "$to")
+    [ "$x" != "not logged in" ] || die "$to is not logged in. Log it in with:  claudefullpool login $(short "$to")"
+    [ -z "$x" ] || die "$to can't be used: $x"
+  fi
+  [ -z "$run" ] && [ -n "$CLAUDEFULLPOOL_RUN_ID" ] && run=$CLAUDEFULLPOOL_RUN_ID     # typed inside Claude:  ! claudefullpool switch
+  if [ -z "$run" ] && [ -n "${CLAUDECODE:-}" ]; then
+    die "This Claude window was not started with claudefullpool, so it can't switch accounts. Type /exit, then run:  claudefullpool continue   (same conversation, with auto-switch)"
+  fi
+  if [ -z "$run" ]; then
+    local -a live=()
+    for f in "$STATE_DIR"/runs/*.json; do
+      [ -f "$f" ] || continue
+      lp=$(jq -r '.launcher_pid // 0' "$f")
+      if is_launcher "$lp"; then live+=("$(basename "$f" .json)"); else rm -f "$f"; fi
+    done
+    [ ${#live[@]} -gt 0 ] || die "No claudefullpool session is running."
+    if [ ${#live[@]} -gt 1 ]; then
+      say "Several claudefullpool sessions are running:"
+      for r in "${live[@]}"; do say "  $r   $(jq -r '"on \(.account) in \(.cwd)"' "$STATE_DIR/runs/$r.json")"; done
+      say "Choose one:  claudefullpool switch ${to:+$(short "$to") }<session>     (or type  ! claudefullpool switch  inside that Claude)"
+      return 1
+    fi
+    run=${live[0]}
+  fi
+  f="$STATE_DIR/runs/$run.json"
+  [ -f "$f" ] || die "No running claudefullpool session '$run'."
+  IFS='|' read -r sid acct lp waiting only cwd < <(jq -r '[.session_id, .account, (.launcher_pid | tostring), (.waiting // false | tostring), .only, .cwd] | map(. // "") | join("|")' "$f")
+  if [ "$run" = "${CLAUDEFULLPOOL_RUN_ID:-}" ] && [ -n "${CLAUDE_CODE_SESSION_ID:-}" ]; then sid=$CLAUDE_CODE_SESSION_ID; fi
+  if [ -z "$to" ]; then
+    CLAUDEFULLPOOL_ONLY=$only
+    pick_account "$acct"
+    to=$PICK
+    [ -n "$to" ] || die "No other account has quota left right now. Nothing changed."
+  elif [ "$to" = "$acct" ] && [ "$waiting" != true ]; then
+    info "This session already uses $to."; return 0
+  fi
+  if [ "$waiting" = true ]; then                # standing by: the launcher looks for this file
+    write_handoff "$run" "$sid" manual "$acct" "$cwd" "$to"
+  else
+    cpid=$(pgrep -P "$lp" 2>/dev/null | head -n1)
+    [ -n "$cpid" ] && [ -n "$sid" ] || die "Could not find the Claude process of $run."
+    write_handoff "$run" "$sid" manual "$acct" "$cwd" "$to"
+    stop_claude_later "$cpid" "$lp" 1
+  fi
+  log_event "MANUAL moved from $acct to $to  run=$run"
+  info "Moving this conversation from $acct to $to. Claude opens it there in a moment."
+}
+
+# ============================== information ==============================
+
+cmd_status() {
+  local i a dir prob lu left week run status r5txt upd f lp sid acct cwd mode waiting shown=0 next
+  scan_running
+  pick_account
+  next=$PICK
+  say "${B}Claude account pool${N}  ${D}$(LC_ALL=C date '+%a %H:%M')${N}"
+  say ""
+  printf "  ${D}%-9s %-8s %-10s %-10s %-8s %-10s %s${N}\n" "ACCOUNT" "5H LEFT" "5H RESETS" "WEEK USED" "WINDOWS" "UPDATED" "STATUS"
+  for i in "${!ACC_NAMES[@]}"; do
+    a=${ACC_NAMES[$i]}; dir=${ACC_DIRS[$i]}
+    prob=$(account_problem "$a")
+    account_free_at "$a"
+    lu=$FREE_AT
+    left="$(five_left)%"; week="$(week_used)%"
+    r5txt="-"
+    if [ -n "$U5" ] && [ -n "$R5" ] && [ "$R5" -gt "$EPOCHSECONDS" ]; then r5txt=$(fmt_time "$R5"); fi
+    upd="never"
+    [ -n "$UPD" ] && upd="$(fmt_dur $((EPOCHSECONDS - UPD))) ago"
+    run=${RUNNING[$dir]:-0}
+    case "$prob" in
+      "not logged in"|"folder missing") left="-" week="-" status="${RED}not logged in${N} — claudefullpool login $(short "$a")" ;;
+      ?*) status="${RED}$prob${N}" ;;
+      *)  if [ -n "$lu" ] && [ "$(limited_reason "$a")" = login ]; then status="${RED}logged out${N} — claudefullpool login $(short "$a")"
+          elif [ -n "$lu" ]; then status="${RED}used up until $(fmt_time "$lu")${N}"
+          elif [ "$a" = "$next" ]; then status="${GRN}ready  ← next${N}"
+          else status="ready"; fi ;;
+    esac
+    printf "  %-9s %-8s %-10s %-10s %-8s %-10s %s\n" "$a" "$left" "$r5txt" "$week" "$run" "$upd" "$status"
+  done
+  for f in "$STATE_DIR"/runs/*.json; do
+    [ -f "$f" ] || continue
+    IFS='|' read -r sid acct lp waiting mode cwd < <(jq -r '[.session_id, .account, (.launcher_pid | tostring), (.waiting // false | tostring), (.mode // "auto"), .cwd] | map(. // "") | join("|")' "$f")
+    if ! is_launcher "$lp"; then rm -f "$f"; continue; fi
+    if [ "$shown" = 0 ]; then say ""; say "  ${D}claudefullpool sessions running now:${N}"; shown=1; fi
+    say "    $(basename "$f" .json)   on $acct ($mode)   in $(pretty_path "$cwd")$([ "$waiting" = true ] && echo "  ${YEL}standing by for quota${N}")"
+  done
+  say ""
+  say "  ${D}The numbers are updated while a Claude window of that account is open.${N}"
+}
+
+cmd_log() {
+  [ -f "$STATE_DIR/pool.log" ] || { say "No events yet."; return 0; }
+  tail -n "${1:-30}" "$STATE_DIR/pool.log"
+}
+
+cmd_reset() {
+  [ -n "${1:-}" ] || die "Usage: claudefullpool reset <account|all>"
+  if [ "$1" = all ]; then
+    rm -f "$STATE_DIR"/limited/* "$STATE_DIR"/usage/*.json 2>/dev/null
+    info "Forgot all limits and quota numbers."
+  else
+    account_dir "$1" >/dev/null || die "Unknown account '$1'."
+    rm -f "$STATE_DIR/limited/$1" "$STATE_DIR/usage/$1.json"
+    info "Forgot $1's limit and quota numbers."
+  fi
+}
+
+shared_ok() {             # config folder -> every shared folder is a link into SHARED_HOME
+  local d
+  for d in $SHARED_DIRS; do
+    [ -L "$1/$d" ] && [ "$(norm_path "$1/$d")" = "$(norm_path "$SHARED_HOME/$d")" ] || return 1
+  done
+  return 0
+}
+
+seen_ago() {              # hook event -> "3m ago" / "never"
+  local f="$STATE_DIR/debug/seen-$1" t
+  [ -f "$f" ] || { echo "never"; return 0; }
+  read -r t < "$f"
+  echo "$(fmt_dur $((EPOCHSECONDS - t))) ago"
+}
+
+cmd_doctor() {
+  local i a dir gj s v plan email issues=0
+  local -A seen=()
+  say "${B}General${N}"
+  if command -v jq >/dev/null; then say "  $OK jq"; else say "  $BAD jq is missing — run install.sh again"; issues=$((issues + 1)); fi
+  if [ -n "$CLAUDE_BIN" ]; then say "  $OK Claude Code $("$CLAUDE_BIN" --version 2>/dev/null | head -n1)"
+  else say "  $BAD Claude Code is not installed — run install.sh again"; issues=$((issues + 1)); fi
+  for v in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_BASE_URL; do
+    [ -n "${!v}" ] && say "  $WRN $v is set in this shell — claudefullpool removes it before starting Claude"
+  done
+  if [ "$(readlink -f "$(command -v claudefullpool 2>/dev/null)")" = "$SELF" ]; then say "  $OK the 'claudefullpool' command"
+  else say "  $BAD the 'claudefullpool' command — run install.sh again"; issues=$((issues + 1)); fi
+  v=$(yolo_problem)
+  if [ "$YOLO" != 1 ]; then say "  $WRN yolo mode is switched off in $(pretty_path "$CONF_FILE")"
+  elif [ -n "$v" ]; then say "  $BAD yolo mode: $v"; issues=$((issues + 1))
+  else say "  $OK yolo mode: full permission, no questions"; fi
+  say "  ${D}hooks last ran: Stop $(seen_ago Stop) · SessionStart $(seen_ago SessionStart) · StopFailure $(seen_ago StopFailure)${N}"
+  scan_running
+  for i in "${!ACC_NAMES[@]}"; do
+    a=${ACC_NAMES[$i]}; dir=${ACC_DIRS[$i]}; gj=$(global_json "$dir"); s="$dir/settings.json"
+    say ""
+    say "${B}$a${N}  $(pretty_path "$dir")"
+    if [ ! -d "$dir" ]; then say "  $BAD not logged in — run: claudefullpool login $(short "$a")"; issues=$((issues + 1)); continue; fi
+    if [ "$(account_problem "$a")" = "not logged in" ]; then
+      say "  $BAD not logged in — run: claudefullpool login $(short "$a")"; issues=$((issues + 1)); continue
+    fi
+    say "  $OK logged in with a subscription ($(jq -r '.claudeAiOauth.subscriptionType // "unknown"' "$dir/.credentials.json") plan)"
+    if [ "$(limited_reason "$a")" = login ] && [ -n "$(limited_until "$a")" ]; then
+      say "  $BAD Claude refused this login a moment ago — run: claudefullpool login $(short "$a")"; issues=$((issues + 1))
+    fi
+    if [ -f "$s" ] && jq -e '.apiKeyHelper // .env.ANTHROPIC_API_KEY // .env.ANTHROPIC_AUTH_TOKEN' "$s" >/dev/null 2>&1; then
+      say "  $BAD API key set in settings.json — not allowed, claudefullpool skips this account"; issues=$((issues + 1))
+    elif [ -f "$gj" ] && jq -e '.primaryApiKey' "$gj" >/dev/null 2>&1; then
+      say "  $BAD logged in with an API key — not allowed, claudefullpool skips this account"; issues=$((issues + 1))
+    else
+      say "  $OK no API key"
+    fi
+    case "$(jq -r '.oauthAccount.hasExtraUsageEnabled | tostring' "$gj" 2>/dev/null)" in
+      false) say "  $OK paid extra usage is off" ;;
+      true)  say "  $BAD paid extra usage is ON, so claudefullpool skips this account. Turn it off on claude.ai (Settings → Usage), then run: claudefullpool login $(short "$a")"; issues=$((issues + 1)) ;;
+      *)     say "  $WRN paid extra usage: unknown (open Claude once on this account)" ;;
+    esac
+    if [ -f "$gj" ] && [ "$(jq -r '.hasCompletedOnboarding // false' "$gj" 2>/dev/null)" != true ] && jq -e '.oauthAccount' "$gj" >/dev/null 2>&1; then
+      say "  $BAD first start not finished — run: claudefullpool setup"; issues=$((issues + 1))
+    fi
+    email=$(jq -r '.oauthAccount.emailAddress // empty' "$gj" 2>/dev/null)
+    if [ -n "$email" ]; then
+      if [ -n "${seen[$email]}" ]; then
+        say "  $BAD same Claude login as ${seen[$email]} — log in with another account: claudefullpool login $(short "$a")"; issues=$((issues + 1))
+      else
+        seen[$email]=$a
+      fi
+    fi
+    if hooks_ok "$dir"; then say "  $OK status bar, hooks and yolo mode are set up"; else say "  $BAD status bar, hooks or yolo mode missing — run: claudefullpool setup"; issues=$((issues + 1)); fi
+    if [ "$(norm_path "$dir")" = "$SHARED_HOME" ]; then
+      say "  $OK conversations: main folder"
+    elif shared_ok "$dir"; then
+      say "  $OK conversations shared with $(pretty_path "$SHARED_HOME")"
+    else
+      say "  $BAD conversations not shared yet — close this account's Claude windows, then run: claudefullpool setup"; issues=$((issues + 1))
+    fi
+    [ "${RUNNING[$dir]:-0}" -gt 0 ] && say "  ${D}· ${RUNNING[$dir]} Claude window(s) open on this account${N}"
+  done
+  say ""
+  if [ "$issues" -eq 0 ]; then say "${GRN}All good.${N} Start with: ${B}claudefullpool${N}"
+  else say "${YEL}$issues thing(s) to fix — see ✗ above.${N}"; fi
+}
+
+# ============================== setup ==============================
+
+accounts_header() {
+  echo "# One Claude account per line:   name   config-folder"
+  echo "# Add one with:  claudefullpool login 2"
+}
+
+create_accounts_file() {
+  local d n
+  {
+    accounts_header
+    printf '%-9s %s\n' acct1 "~/.claude"
+    for d in "$HOME"/.claude-account*; do
+      [ -d "$d" ] || continue
+      n=${d##*/.claude-account}
+      printf '%-9s %s\n' "acct$n" "~/.claude-account$n"
+    done
+  } > "$ACCOUNTS_FILE"
+}
+
+backup_file() {           # file label
+  mkdir -p "$STATE_DIR/backups"
+  cp -p "$1" "$STATE_DIR/backups/$2.$(date +%Y%m%d-%H%M%S)" 2>/dev/null
+}
+
+other_copies() {          # settings.json -> the hook folders of other copies of this tool on this PC, as JSON
+  jq -r '[.statusLine.command, (.hooks // {} | .[][]? | .hooks[]?.command)] | .[] | strings' "$1" 2>/dev/null \
+    | grep -oE '[^" ][^"]*/hooks/(statusline|stop-failure|stop|session-start)\.sh' | sed 's|[^/]*$||' | sort -u | while read -r d; do
+        [ "$d" != "$POOL_HOME/hooks/" ] || continue
+        if [ -f "${d%hooks/}accounts.conf" ] || [ ! -d "$d" ]; then printf '%s\n' "$d"; fi      # no folder: a copy that was moved or removed
+      done | jq -R . | jq -s -c .
+}
+
+install_hooks() {         # config folder
+  local s="$1/settings.json" tmp old yolo=false copies
+  [ "$YOLO" = 1 ] && yolo=true
+  [ -f "$s" ] || echo '{}' > "$s"
+  if ! jq empty "$s" 2>/dev/null; then say "  $BAD $(pretty_path "$s") is not valid JSON — skipped"; return 1; fi
+  copies=$(other_copies "$s")
+  old=$(jq -r --argjson c "$copies" '(.statusLine.command // "") as $l | if any($c[]; . as $d | $l | contains($d)) then "" else $l end' "$s")
+  if [ -n "$old" ] && [[ "$old" != *"$POOL_HOME/hooks/"* ]]; then say "  $WRN replacing your old status line (a backup is in state/backups)"; fi
+  backup_file "$s" "$(basename "$1")-settings.json"
+  tmp="$s.claudefullpool.$$"
+  if jq --arg home "$POOL_HOME/hooks/" --argjson yolo "$yolo" --argjson copies "$copies" '
+      def cmd($n): "\"" + $home + $n + "\"";
+      def ours: (.command // "") as $c | any(($copies + [$home])[]; . as $d | $c | contains($d));
+      def strip: map(.hooks = ((.hooks // []) | map(select(ours | not)))) | map(select((.hooks | length) > 0));
+      def put($ev; $n): .hooks[$ev] = (((.hooks[$ev] // []) | strip) + [{hooks: [{type: "command", command: cmd($n), timeout: 10}]}]);
+      .statusLine = {type: "command", command: cmd("statusline.sh"), padding: 0}
+      | .hooks = (.hooks // {})
+      | put("StopFailure"; "stop-failure.sh")
+      | put("Stop"; "stop.sh")
+      | put("SessionStart"; "session-start.sh")
+      | if $yolo then .skipDangerousModePermissionPrompt = true else . end
+    ' "$s" > "$tmp"; then
+    mv -f "$tmp" "$s"
+  else
+    rm -f "$tmp"; say "  $BAD could not update $(pretty_path "$s")"; return 1
+  fi
+}
+
+link_shared() {           # account folder — make projects/ and file-history/ point at SHARED_HOME
+  local a=$1 dir=$2 d src dst pending=0
+  if [ "$(norm_path "$dir")" = "$SHARED_HOME" ]; then
+    say "  $OK conversations: main folder (the other accounts share it)"
+    return 0
+  fi
+  for d in $SHARED_DIRS; do
+    src="$SHARED_HOME/$d"; dst="$dir/$d"
+    mkdir -p "$src"
+    if [ -L "$dst" ]; then
+      [ "$(norm_path "$dst")" = "$(norm_path "$src")" ] && continue
+      say "  $WRN $d is a link to somewhere else — left as it is"; pending=1; continue
+    fi
+    if [ -e "$dst" ]; then
+      scan_running
+      if [ "${RUNNING[$(norm_path "$dir")]:-0}" -gt 0 ]; then
+        pending=1; continue
+      fi
+      if ! rsync -a --ignore-existing "$dst/" "$src/"; then say "  $BAD could not copy $d — left as it is"; pending=1; continue; fi
+      mkdir -p "$STATE_DIR/backups"
+      mv "$dst" "$STATE_DIR/backups/$a-$d-$(date +%Y%m%d-%H%M%S)"
+    fi
+    ln -s "$src" "$dst"
+  done
+  if [ "$pending" = 0 ]; then
+    say "  $OK conversations shared with $(pretty_path "$SHARED_HOME")"
+  else
+    say "  $WRN conversations not shared yet — Claude is open on this account. Close it, then run: claudefullpool setup"
+  fi
+}
+
+finish_first_start() {    # folder — an account that is logged in does not need Claude's first-time screens (theme, login)
+  local gj
+  gj=$(global_json "$1")
+  jq -e '.oauthAccount and .hasCompletedOnboarding != true' "$gj" >/dev/null 2>&1 || return 0
+  edit_config "$gj" '.hasCompletedOnboarding = true'
+}
+
+setup_account() {
+  local a=$1 dir
+  dir=$(account_dir "$a")
+  say "${B}$a${N}  $(pretty_path "$dir")"
+  [ "$(norm_path "$dir")" != "$SHARED_HOME" ] || mkdir -p -m 700 "$dir"
+  if [ ! -d "$dir" ]; then say "  $WRN not logged in yet — claudefullpool login $(short "$a")"; return 0; fi
+  install_hooks "$dir" && say "  $OK status bar + hooks installed$([ "$YOLO" = 1 ] && echo ", yolo mode on")"
+  finish_first_start "$dir"
+  link_shared "$a" "$dir"
+}
+
+install_command() {
+  local bin="$HOME/.local/bin"
+  mkdir -p "$bin"
+  ln -sfn "$SELF" "$bin/claudefullpool"
+  [ ! -L "$bin/claudepool" ] || ln -sfn "$SELF" "$bin/claudepool"       # its name before; keeps working where it was used
+  case ":$PATH:" in
+    *":$bin:"*) say "$OK command ready: ${B}claudefullpool${N}" ;;
+    *) say "$WRN open a new terminal to use the claudefullpool command ($(pretty_path "$bin") must be in PATH)" ;;
+  esac
+}
+
+take_over() {             # an older "claudepool" on this PC: go on with its accounts, settings and quota numbers
+  local old f p found=" " open=0
+  old=$(readlink -f "$HOME/.local/bin/claudepool" 2>/dev/null) && old=$(dirname "$old") || return 0
+  [ "$old" != "$(norm_path "$POOL_HOME")" ] && [ -f "$old/accounts.conf" ] || return 0
+  for p in $(pgrep -u "$(id -u)" -f claudepool); do
+    [ "$p" != "$PPID" ] || continue           # ../claudepool/claudepool, which starts this
+    f=$({ tr '\0' '\n' < "/proc/$p/cmdline"; } 2>/dev/null | head -n 2 | grep -aE '(^|/)claudepool$')
+    if [ -n "$f" ] && [ "$(cd "/proc/$p/cwd" 2>/dev/null && readlink -f "$f")" = "$old/claudepool" ]; then found+="$p "; fi
+  done
+  for p in $found; do                         # a window can have helper processes: count only the first one
+    [[ "$found" == *" $(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ') "* ]] || open=$((open + 1))
+  done
+  [ "$open" -eq 0 ] || die "$open claudepool window(s) are still open. Close them first (/exit in each), then run this again."
+  [ -f "$ACCOUNTS_FILE" ] || { accounts_header; grep -vE '^[[:space:]]*(#|$)' "$old/accounts.conf"; } > "$ACCOUNTS_FILE"
+  if [ ! -f "$CONF_FILE" ] && [ -f "$old/pool.conf" ] \
+     && [ "$(grep -E '^[A-Z_]+=' "$old/pool.conf" | md5sum)" != "e44fef938b289f6703dbe8e6b8f92d39  -" ]; then
+    cp "$old/pool.conf" "$CONF_FILE"          # only if a setting was changed; else the new defaults are better
+  fi
+  for f in usage limited pool.log; do
+    [ ! -e "$old/state/$f" ] || cp -rn "$old/state/$f" "$STATE_DIR/"
+  done
+  info "Took over the accounts and settings of the older claudepool in $(pretty_path "$old")."
+}
+
+cmd_setup() {
+  local a
+  command -v jq >/dev/null || die "jq is needed: sudo apt install jq"
+  [ -n "$CLAUDE_BIN" ] || die "Claude Code is not installed. Install everything with:  $INSTALL"
+  mkdir -p "$STATE_DIR"/{usage,limited,handoff,runs,claims,backups,debug}
+  chmod +x "$POOL_HOME/claudefullpool" "$POOL_HOME"/hooks/*.sh 2>/dev/null
+  take_over
+  if [ ! -f "$CONF_FILE" ] && [ -f "$POOL_HOME/pool.conf.example" ]; then cp "$POOL_HOME/pool.conf.example" "$CONF_FILE"; fi
+  [ -f "$ACCOUNTS_FILE" ] || create_accounts_file
+  load_accounts
+  if [ ${#ACC_NAMES[@]} -eq 0 ]; then printf '%-9s %s\n' acct1 "~/.claude" >> "$ACCOUNTS_FILE"; load_accounts; fi
+  for a in "${ACC_NAMES[@]}"; do setup_account "$a"; done
+  say ""
+  install_command
+}
+
+claude_as() {             # config-folder args... — run claude as that account
+  local dir=$1
+  shift
+  if is_default_dir "$dir"; then env -u CLAUDE_CONFIG_DIR "$CLAUDE_BIN" "$@"
+  else CLAUDE_CONFIG_DIR="$dir" "$CLAUDE_BIN" "$@"; fi
+}
+
+login_email() {           # config folder -> the Claude login it uses (empty if none)
+  jq -r '.oauthAccount.emailAddress // empty' "$(global_json "$1")" 2>/dev/null
+}
+
+new_account() {           # name [config-folder] — a new line in accounts.conf, with the same settings as the main account
+  local name=$1 dir=${2:-} full
+  if [ -z "$dir" ]; then
+    if [ "$name" = acct1 ]; then dir="~/.claude"
+    elif [[ "$name" =~ ^acct([0-9]+)$ ]]; then dir="~/.claude-account${BASH_REMATCH[1]}"
+    else dir="~/.claude-$name"; fi
+  fi
+  full=$(norm_path "$dir")
+  if account_of_dir "$full" >/dev/null; then die "$(pretty_path "$full") is already used by $(account_of_dir "$full")."; fi
+  mkdir -p "$full" && chmod 700 "$full"
+  if [ ! -f "$full/settings.json" ]; then
+    if [ -f "$SHARED_HOME/settings.json" ]; then cp "$SHARED_HOME/settings.json" "$full/settings.json"; else echo '{}' > "$full/settings.json"; fi
+  fi
+  if [ -s "$ACCOUNTS_FILE" ] && [ -n "$(tail -c1 "$ACCOUNTS_FILE")" ]; then echo >> "$ACCOUNTS_FILE"; fi
+  printf '%-9s %s\n' "$name" "$dir" >> "$ACCOUNTS_FILE"
+  load_accounts
+  setup_account "$name"
+}
+
+cmd_login() {             # account [claude auth login options, e.g. --email you@example.com]
+  local name=${1:-} dir p old new i other open
+  [[ "$name" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]] || die "Which account? For example:  claudefullpool login 1"
+  shift
+  need_terminal login "$(short "$name")"
+  [ -n "$CLAUDE_BIN" ] || die "Claude Code is not installed. Install everything with:  $INSTALL"
+  if [ ${#ACC_NAMES[@]} -eq 0 ]; then cmd_setup; fi
+  account_dir "$name" >/dev/null || new_account "$name"
+  dir=$(account_dir "$name")
+  clean_env
+  mkdir -p -m 700 "$dir"
+
+  # a Claude window that is still open would keep (and save back) the old login
+  scan_running
+  open=${RUNNING[$(norm_path "$dir")]:-0}
+  if [ "$open" -gt 0 ]; then
+    die "$name has $open Claude window(s) open. Close them first (/exit), then run: claudefullpool login $(short "$name")"
+  fi
+
+  old=$(login_email "$dir")
+  say ""
+  say "${B}Log in $name${N}  ${D}$(pretty_path "$dir")${N}"
+  if [ -n "$old" ]; then
+    say "Now: $old — the new login replaces it."
+    claude_as "$dir" auth logout >/dev/null 2>&1
+  fi
+  say "A browser page opens (or a link is printed). Sign in with the Claude account you want for $name."
+  say "${D}Tip: if the browser is signed in to another Claude account, open the link in a private window.${N}"
+  say ""
+  claude_as "$dir" auth login --claudeai "$@" || die "The login did not finish. Try again:  claudefullpool login $(short "$name")"
+  finish_first_start "$dir"
+
+  new=$(login_email "$dir")
+  if [ "$(limited_reason "$name")" = login ]; then rm -f "$STATE_DIR/limited/$name"; fi
+  if [ -n "$new" ] && [ "$new" != "$old" ]; then
+    rm -f "$STATE_DIR/limited/$name" "$STATE_DIR/usage/$name.json"      # those numbers were the old login's
+  fi
+  log_event "LOGIN  $name logged in"
+  say ""
+  info "$name is logged in as ${B}${new:-?}${N}"
+  for i in "${!ACC_NAMES[@]}"; do
+    other=${ACC_NAMES[$i]}
+    [ "$other" = "$name" ] && continue
+    if [ -n "$new" ] && [ "$(login_email "${ACC_DIRS[$i]}")" = "$new" ]; then
+      warn "$other has the same login, so the two share one quota. Log in with another Claude account: claudefullpool login $(short "$name")"
+    fi
+  done
+  p=$(account_problem "$name")
+  case "$p" in
+    "") info "${GRN}$name is ready.${N} Start with: ${B}claudefullpool${N}" ;;
+    *"extra usage"*) warn "$name: $p. Turn it off on claude.ai (Settings → Usage), then run: claudefullpool login $(short "$name")" ;;
+    *) warn "$name: $p" ;;
+  esac
+}
+
+cmd_add() {               # name [config-folder] — like "login", for an account with its own name or folder
+  local name=${1:-}
+  [[ "$name" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]] || die "Usage: claudefullpool add <name> [config-folder]"
+  need_terminal login "$(short "$name")"
+  if account_dir "$name" >/dev/null; then die "$name exists already. Log it in with:  claudefullpool login $(short "$name")"; fi
+  if [ ${#ACC_NAMES[@]} -eq 0 ]; then cmd_setup; fi
+  new_account "$name" "${2:-}"
+  cmd_login "$name"
+}
+
+cmd_uninstall() {
+  local i dir s tmp
+  for i in "${!ACC_NAMES[@]}"; do
+    dir=${ACC_DIRS[$i]}; s="$dir/settings.json"
+    [ -f "$s" ] || continue
+    backup_file "$s" "$(basename "$dir")-settings.json"
+    tmp="$s.claudefullpool.$$"
+    if jq --arg home "$POOL_HOME/hooks/" '
+        def strip: map(.hooks = ((.hooks // []) | map(select((.command // "") | contains($home) | not))))
+                   | map(select((.hooks | length) > 0));
+        (if ((.statusLine.command // "") | contains($home)) then del(.statusLine) else . end)
+        | if .hooks then
+            .hooks |= (with_entries(.value |= strip) | with_entries(select((.value | length) > 0)))
+            | (if (.hooks | length) == 0 then del(.hooks) else . end)
+          else . end
+      ' "$s" > "$tmp"; then
+      mv -f "$tmp" "$s" && say "$OK ${ACC_NAMES[$i]}: hooks and status bar removed"
+    fi
+    rm -f "$tmp" 2>/dev/null
+  done
+  for i in claudefullpool claudepool; do
+    if [ "$(readlink -f "$HOME/.local/bin/$i" 2>/dev/null)" = "$SELF" ]; then
+      rm -f "$HOME/.local/bin/$i" && say "$OK removed the $i command"
+    fi
+  done
+  say "Conversations stay shared — they are all in $(pretty_path "$SHARED_HOME")/projects."
+}
+
+# ============================== main ==============================
+
+main() {
+  local name
+  case "${1:-}" in        # everything that starts Claude first gets the latest version
+    status|s|--status|switch|add|login|reset|log|logs|setup|doctor|uninstall|help|-h|--help) ;;
+    update) cmd_update; return ;;
+    *) self_update "$@" ;;
+  esac
+  load_accounts
+  while [ $# -gt 0 ]; do  # what comes before the command: 1,2 / manual / fix 1
+    case "$1" in
+      manual|switchoff|switch-off|ask) MANUAL=1 ;;
+      auto|switchon|switch-on) ;;
+      fix|use) [ -n "${2:-}" ] || die "Which account? For example:  claudefullpool fix 1"
+               FIX_ARG=$2 FIX_ACCT=$(acct_name "$2")
+               known_account "$FIX_ACCT"
+               shift ;;
+      *) [ -z "$GROUP_ARG" ] && is_group "$1" || break
+         [ "${2:-}" != login ] || { set -- login "$1" "${@:3}"; break; }        # "claudefullpool 1 login"
+         set_group "$1" ;;
+    esac
+    shift
+  done
+  [ -z "$FIX_ACCT" ] || in_group "$FIX_ACCT" || die "$FIX_ACCT is not one of the accounts $GROUP_ARG."
+  case "${1:-}" in
+    status|s|--status) cmd_status ;;
+    switch)         shift; cmd_switch "$@" ;;
+    resume)         shift
+                    if [[ "${1:-}" == *,* ]] && [ -z "$GROUP_ARG" ] && is_group "$1"; then set_group "$1"; shift; fi
+                    cmd_run --resume "$@" ;;                 # no id = Claude's list of conversations
+    continue)       shift; cmd_run --continue "$@" ;;
+    login|add|reset) name=$1; shift
+                    case "${1:-}" in ""|-*) ;; *) set -- "$(acct_name "$1")" "${@:2}" ;; esac
+                    "cmd_$name" "$@" ;;
+    log|logs)       shift; cmd_log "$@" ;;
+    setup)          cmd_setup ;;
+    doctor)         cmd_doctor ;;
+    uninstall)      cmd_uninstall ;;
+    help|-h|--help) cmd_help ;;
+    --)             shift; cmd_run "$@" ;;
+    *)              cmd_run "$@" ;;
+  esac
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; fi

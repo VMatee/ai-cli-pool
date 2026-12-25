@@ -1,67 +1,114 @@
 # AI CLI Pool
 
-Use several subscription accounts with one command. When an account reaches its usage
-limit, the same conversation continues on another account.
+Use several subscription accounts with one command. When an account reaches its usage limit, the
+same conversation continues on another account. When all are used up, it stands by until one
+resets and then continues by itself.
 
-| Tool | For | Guide |
+| Command | For | Details |
 |---|---|---|
-| `claudepool` | Claude Code | [claudepool/README.md](claudepool/README.md) |
-| `codexfullpool` | OpenAI Codex CLI | [codexfullpool/README.md](codexfullpool/README.md) |
+| `claudefullpool` | Claude Code with several Claude accounts | [guide](claudefullpool/README.md) |
+| `codexfullpool` | OpenAI Codex with several ChatGPT accounts | [guide](codexfullpool/README.md) |
 
-> **Warning:** both tools start in yolo mode: the AI can run commands and change files
-> without asking first. Use them only on a PC and in projects where that is OK.
+Both work the same way and use the same words.
 
-## Install
+> **Warning: both run in yolo mode.** The AI has full permission. It runs commands and changes
+> files without asking you. Use them only on a PC and in projects where that is OK.
 
-Clone this repository to a place where it can stay. The commands link to it.
+## 1. Install
 
-```bash
-git clone https://github.com/VMatee/ai-cli-pool.git
-cd ai-cli-pool
-```
-
-**claudepool** needs Linux, bash 5, `git`, `jq`, `rsync` and Claude Code 2.1.332 or newer:
+In a terminal, as your normal user (without sudo):
 
 ```bash
-./claudepool/claudepool setup
-claudepool add 2           # log in each extra account (opens the browser)
-claudepool doctor          # check everything
+curl -fsSL https://raw.githubusercontent.com/VMatee/ai-cli-pool/main/install.sh | bash
 ```
 
-**codexfullpool** needs Linux or macOS, `git` and Python 3.9 or newer:
+This installs everything that is missing, also Claude Code and Codex, turns yolo mode on and makes
+the two commands. Then open a new terminal. You can run it again at any time.
+
+- **"curl: command not found"** (new Ubuntu): run `sudo apt install curl` first.
+- **Only one of the two:** end the line with `| bash -s claude` or `| bash -s codex`.
+- **Windows:** run `wsl --install` in PowerShell, open Ubuntu, and run the line there.
+- **Mac:** only `codexfullpool`, and not tested yet.
+
+## 2. Log in
+
+Once for each account. A browser page opens; use a different account for each number.
+You can have as many as you like: `login 3`, `login 4`, …
 
 ```bash
-./codexfullpool/install.sh
-codexfullpool 1 login      # then 2 login, 3 login
-codexfullpool --status
+claudefullpool login 1
+claudefullpool login 2
 ```
+
+```bash
+codexfullpool login 1
+codexfullpool login 2
+```
+
+## 3. Start
+
+In your project folder, type `claudefullpool` or `codexfullpool`. That's all.
+
+## All commands
+
+Type these after `claudefullpool` or `codexfullpool`:
+
+| | What it does |
+|---|---|
+| *(nothing)* | start on the account with the most quota left; switch by itself at a limit |
+| `1,2` | use only accounts 1 and 2 |
+| `1` | use only account 1 |
+| `manual` | ask me before switching |
+| `resume` | choose an old conversation and go on with it |
+| `continue` | open the last conversation in this folder |
+| `login 1` | log in account 1, or give it another login |
+| `status` | quota of every account |
+| `switch` | move the open conversation to another account now (`switch 2` = to account 2) |
+| `update` | get the latest version now |
+| `doctor` | check that everything works |
+| `log` | what happened: starts, limits, switches |
+| `uninstall` | remove the command; logins and conversations stay |
+| `help` | this list |
+
+You can combine them: `claudefullpool 1,2 manual`, `codexfullpool 1,2 resume`.
+
+While the AI is running, type `status`, `switch` and `log` in a second terminal.
+
+## At a usage limit
+
+**Automatic** (the normal way): the conversation moves to the account with the most quota left and
+goes on where it stopped. You don't have to do anything.
+
+**Manual** (`claudefullpool manual`, `codexfullpool manual`): it asks you.
+
+```
+acct1 is used up. What do you want to do?
+  1. Switch  Continue on acct2 (70% left).
+  2. Wait    Stand by until acct1 resets (about 18:40), then continue.
+  3. Stop    Do nothing. You can open the conversation again later.
+```
+
+**All accounts are used up:** it stands by until the first one resets, then continues by itself.
+Keep the window open and the PC awake. With `1,2` it waits for account 1 or 2 and never uses another one.
+
+Only subscription logins are used, never an API key and never paid extra usage.
 
 ## Updates are automatic
 
-Every time you start `claudepool` or `codexfullpool`, it first gets the latest version from
-the `main` branch of this repository, then starts on that version. You don't need to do anything.
+Every start of `claudefullpool` or `codexfullpool` first gets the latest version from this
+repository. You don't have to do anything.
 
-- To update without starting: `claudepool update` or `codexfullpool update`. Both update both tools.
-- Windows that are already open keep running. Restart them to use the new version.
-- If GitHub can't be reached, the installed version starts and a message tells you.
-- Your accounts, logins and settings are never changed by an update.
-- If you edited the program files, the update is not installed and a message tells you.
-- Only a `git clone` can update itself. A zip or a copied folder can't.
-
-### Moving from an older copy
-
-For claudepool, remove the old copy's hooks first:
-
-```bash
-claudepool uninstall                                  # the old copy; conversations are kept
-git clone https://github.com/VMatee/ai-cli-pool.git
-cp OLD-FOLDER/accounts.conf OLD-FOLDER/pool.conf ai-cli-pool/claudepool/
-./ai-cli-pool/claudepool/claudepool setup
-```
-
-For codexfullpool, run `./codexfullpool/install.sh` from the clone. It replaces the old links and keeps your logins.
+- Windows that are open keep running. Start them again to use the new version.
+- Your logins, accounts and settings are never changed by an update.
+- If GitHub can't be reached, the installed version starts and tells you so.
+- If you changed the program files yourself, the update is not installed and it tells you so.
 
 ## For maintainers
 
-Everything pushed to `main` reaches every user the next time they start a tool, and it runs
-without approval prompts. Run `claudepool/tests/run-tests.sh` before you push, and never commit logins.
+Everything pushed to `main` reaches every user at their next start and runs without asking them.
+So, before every push:
+
+1. Run the tests: `claudefullpool/tests/run-tests.sh`.
+2. Never commit logins, `accounts.conf`, `pool.conf` or `state/`.
+
+`claudepool/` is only there for PCs that installed `claudefullpool` under its first name.

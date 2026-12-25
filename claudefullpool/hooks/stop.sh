@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Stop hook: a turn finished normally.
-# Inside a claudepool session: if this account has used SWITCH_AT% (default 95%) of its
+# Inside a claudefullpool session: if this account has used SWITCH_AT% (default 95%) of its
 # 5-hour quota and another account has more left, move the conversation now —
 # between turns, instead of being cut off in the middle of the next one.
 . "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
 
 input=$(cat)
 hook_seen Stop
-[ -n "$CLAUDEPOOL_RUN_ID" ] || exit 0          # not started by claudepool
-case "$CLAUDEPOOL_MODE" in fixed*) exit 0 ;; esac   # claudepool fix: stay until the real limit
-[ -z "$CLAUDEPOOL_PRINT_MODE" ] || exit 0      # claude -p: nothing to move between turns
+[ -n "$CLAUDEFULLPOOL_RUN_ID" ] || exit 0          # not started by claudefullpool
+case "$CLAUDEFULLPOOL_MODE" in manual*|fixed*) exit 0 ;; esac   # manual / fix: stay until the real limit
+[ -z "$CLAUDEFULLPOOL_PRINT_MODE" ] || exit 0      # claude -p: nothing to move between turns
 [[ "$SWITCH_AT" =~ ^[0-9]+$ ]] || exit 0       # SWITCH_AT=off
 [ "$(jq -r '.stop_hook_active // false' <<<"$input" 2>/dev/null)" = true ] && exit 0
 

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# claudepool shared code. Sourced by ./claudepool and by the hook scripts — not run directly.
+# claudefullpool shared code. Sourced by ./claudefullpool and by the hook scripts — not run directly.
 
 # ---------- where things live ----------
-POOL_HOME="${CLAUDEPOOL_HOME:-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)}"
-STATE_DIR="${CLAUDEPOOL_STATE:-$POOL_HOME/state}"
-ACCOUNTS_FILE="${CLAUDEPOOL_ACCOUNTS:-$POOL_HOME/accounts.conf}"
-CONF_FILE="${CLAUDEPOOL_CONF:-$POOL_HOME/pool.conf}"
+POOL_HOME="${CLAUDEFULLPOOL_HOME:-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)}"
+STATE_DIR="${CLAUDEFULLPOOL_STATE:-$POOL_HOME/state}"
+ACCOUNTS_FILE="${CLAUDEFULLPOOL_ACCOUNTS:-$POOL_HOME/accounts.conf}"
+CONF_FILE="${CLAUDEFULLPOOL_CONF:-$POOL_HOME/pool.conf}"
 
 declare -a ACC_NAMES=() ACC_DIRS=() KEEP=()
 declare -A RUNNING=()
@@ -78,7 +78,7 @@ log_event() {
   return 0
 }
 
-hook_seen() {             # remember when a hook last ran (shown by "claudepool doctor")
+hook_seen() {             # remember when a hook last ran (shown by "claudefullpool doctor")
   mkdir -p "$STATE_DIR/debug" 2>/dev/null
   printf '%s\n' "$EPOCHSECONDS" > "$STATE_DIR/debug/seen-$1" 2>/dev/null
   return 0
@@ -92,7 +92,7 @@ WAIT_POLL=30
 RESET_MARGIN=60          # seconds added to a reset time, to be safe
 SHARED_HOME="~/.claude"
 SHARED_DIRS="projects file-history"
-CONTINUE_PROMPT="Your last turn was cut off because the Claude account hit its usage limit. This conversation has now moved to another account. First check where the work stands (git status, the files you were editing, anything that was running), then continue the task from where you stopped. If it was already finished, just say so."
+CONTINUE_PROMPT="The last turn was cut off by a limit of the account, which is solved now. First check where the work stands (git status, the files you were editing, anything that was running), then continue from where you stopped. If it was already finished, just say so."
 # shellcheck disable=SC1090
 [ -f "$CONF_FILE" ] && . "$CONF_FILE"
 SHARED_HOME=$(norm_path "$SHARED_HOME")
@@ -132,13 +132,13 @@ acct_name() {             # "3" -> "acct3" (a number is short for acctN); names 
   if [[ "$1" =~ ^[0-9]+$ ]]; then printf 'acct%s\n' "$1"; else printf '%s\n' "$1"; fi
 }
 
-in_group() {              # may this account be used in this run? ("claudepool 1,2" sets CLAUDEPOOL_ONLY)
-  [ -z "$CLAUDEPOOL_ONLY" ] || [[ " $CLAUDEPOOL_ONLY " == *" $1 "* ]]
+in_group() {              # may this account be used in this run? ("claudefullpool 1,2" sets CLAUDEFULLPOOL_ONLY)
+  [ -z "$CLAUDEFULLPOOL_ONLY" ] || [[ " $CLAUDEFULLPOOL_ONLY " == *" $1 "* ]]
 }
 
 current_account() {       # the account this Claude process runs as
   account_of_dir "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" && return 0
-  if [ -n "$CLAUDEPOOL_ACCOUNT" ]; then printf '%s\n' "$CLAUDEPOOL_ACCOUNT"; return 0; fi
+  if [ -n "$CLAUDEFULLPOOL_ACCOUNT" ]; then printf '%s\n' "$CLAUDEFULLPOOL_ACCOUNT"; return 0; fi
   return 1
 }
 
@@ -220,7 +220,13 @@ limited_until() {         # account -> epoch, while it is marked as limited
   return 0
 }
 
-mark_limited() {          # account until reason
+limited_reason() {        # account -> limit | login (its login no longer works)
+  local _t r=""
+  [ -f "$STATE_DIR/limited/$1" ] && read -r _t r < "$STATE_DIR/limited/$1"
+  printf '%s\n' "$r"
+}
+
+mark_limited() {          # account until reason: limit | login
   mkdir -p "$STATE_DIR/limited"
   printf '%s %s\n' "$2" "$3" > "$STATE_DIR/limited/$1"
 }
@@ -239,7 +245,7 @@ account_problem() {       # prints why an account must not be used; prints nothi
   local dir gj s
   dir=$(account_dir "$1") || { echo "not in accounts.conf"; return 0; }
   [ -d "$dir" ] || { echo "folder missing"; return 0; }
-  jq -e '.claudeAiOauth.refreshToken // .claudeAiOauth.accessToken' "$dir/.credentials.json" >/dev/null 2>&1 \
+  jq -e '.claudeAiOauth | (.refreshToken // .accessToken // "") != ""' "$dir/.credentials.json" >/dev/null 2>&1 \
     || { echo "not logged in"; return 0; }
   if [ -f "$dir/settings.json" ] && jq -e '.apiKeyHelper // .env.ANTHROPIC_API_KEY // .env.ANTHROPIC_AUTH_TOKEN' "$dir/settings.json" >/dev/null 2>&1; then
     echo "API key in settings.json (not allowed)"; return 0
@@ -304,17 +310,21 @@ pick_account() {
 }
 
 # ---------- moving a conversation to another account ----------
-find_claude_pid() {       # the Claude process running this hook — only if claudepool started it directly
-  local lp="$CLAUDEPOOL_LAUNCHER_PID" pid ppid comm
-  [[ "$lp" =~ ^[0-9]+$ ]] && [ "$lp" -gt 1 ] || return 1
-  # the launcher must really be claudepool ("bash …/claudepool"), not just something in a folder with that name
-  { tr '\0' '\n' < "/proc/$lp/cmdline"; } 2>/dev/null | head -n 2 | grep -qaE '^(.*/)?claudepool$' || return 1
+is_launcher() {           # pid -> is that a running claudefullpool? ("claudepool" was the command's name before)
+  [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -gt 1 ] || return 1
+  # it runs as "bash …/claudefullpool"; something in a folder with that name does not count
+  { tr '\0' '\n' < "/proc/$1/cmdline"; } 2>/dev/null | head -n 2 | grep -qaE '^(.*/)?claude(full)?pool$'
+}
+
+find_claude_pid() {       # the Claude process running this hook — only if claudefullpool started it directly
+  local lp="$CLAUDEFULLPOOL_LAUNCHER_PID" pid ppid comm
+  is_launcher "$lp" || return 1
   pid=$$
   while [ -n "$pid" ] && [ "$pid" -gt 1 ]; do
     read -r ppid comm < <(ps -o ppid=,comm= -p "$pid" 2>/dev/null)
     [ -n "$ppid" ] || return 1
     if [ "$comm" = claude ] && [ "$pid" != "$$" ]; then
-      # the nearest Claude above us: act only if claudepool started it
+      # the nearest Claude above us: act only if claudefullpool started it
       # (not for a claude that was run inside another Claude session)
       if [ "$ppid" = "$lp" ]; then printf '%s\n' "$pid"; return 0; fi
       return 1
@@ -334,21 +344,21 @@ stop_claude_later() {     # pid launcher-pid delay — SIGTERM is Claude's norma
     kill -KILL "$1" 2>/dev/null' _ "$1" "$2" "${3:-1.5}" </dev/null >/dev/null 2>&1 &
 }
 
-write_handoff() {         # run-id session reason from-account folder
+write_handoff() {         # run-id session reason from-account folder [to-account]
   mkdir -p "$STATE_DIR/handoff"
   local f="$STATE_DIR/handoff/$1.json"
-  jq -n --arg sid "$2" --arg reason "$3" --arg from "$4" --arg cwd "$5" --argjson at "$EPOCHSECONDS" \
-    '{session_id: $sid, reason: $reason, from: $from, cwd: $cwd, at: $at}' > "$f.tmp.$$" && mv -f "$f.tmp.$$" "$f"
+  jq -n --arg sid "$2" --arg reason "$3" --arg from "$4" --arg cwd "$5" --arg to "${6:-}" --argjson at "$EPOCHSECONDS" \
+    '{session_id: $sid, reason: $reason, from: $from, to: $to, cwd: $cwd, at: $at}' > "$f.tmp.$$" && mv -f "$f.tmp.$$" "$f"
 }
 
-pool_handoff() {          # session reason from-account folder — only acts inside a claudepool session
-  [ -n "$CLAUDEPOOL_RUN_ID" ] && [ -n "$CLAUDEPOOL_LAUNCHER_PID" ] || return 0
+pool_handoff() {          # session reason from-account folder — only acts inside a claudefullpool session
+  [ -n "$CLAUDEFULLPOOL_RUN_ID" ] && [ -n "$CLAUDEFULLPOOL_LAUNCHER_PID" ] || return 0
   local cpid
   if ! cpid=$(find_claude_pid); then
-    log_event "WARN   could not find the Claude process of run $CLAUDEPOOL_RUN_ID — not switching"
+    log_event "WARN   could not find the Claude process of run $CLAUDEFULLPOOL_RUN_ID — not switching"
     return 0
   fi
-  write_handoff "$CLAUDEPOOL_RUN_ID" "$@" && stop_claude_later "$cpid" "$CLAUDEPOOL_LAUNCHER_PID" 1.5
+  write_handoff "$CLAUDEFULLPOOL_RUN_ID" "$@" && stop_claude_later "$cpid" "$CLAUDEFULLPOOL_LAUNCHER_PID" 1.5
 }
 
 # ---------- when does a limit end? ----------
@@ -364,15 +374,19 @@ parse_reset_text() {      # "…resets 6:40pm…", "…resets in 2h 5m…" or "�
   t=$(grep -oiE 'resets( at)? [0-9]{1,2}(:[0-9]{2})? ?([ap]m)?' <<<"$txt" | head -n1 | sed -E 's/^[Rr][Ee][Ss][Ee][Tt][Ss]( [Aa][Tt])? //')
   [ -n "$t" ] || return 0
   e=$(LC_ALL=C date -d "today $t" +%s 2>/dev/null) || return 0
-  [ "$e" -le "$EPOCHSECONDS" ] && e=$((e + 86400))
+  [ "$e" -le $((EPOCHSECONDS - 120)) ] && e=$((e + 86400))      # "6:40pm" at 18:40:20 means now, not tomorrow
   printf '%s\n' "$e"
 }
 
 guess_reset() {           # account message -> epoch when it should work again (+1 min margin)
-  local e
+  local e x
   e=$(parse_reset_text "$2")
-  if [ -z "$e" ]; then
-    read_usage "$1"
+  read_usage "$1"
+  if [ -n "$e" ]; then
+    for x in "$R5" "$R7"; do                    # the message knows the minute, the status bar the second
+      if [ -n "$x" ] && [ $((x - e)) -ge -90 ] && [ $((x - e)) -le 90 ]; then e=$x; break; fi
+    done
+  else
     if [ -n "$U7" ] && [ "$U7" -ge 99 ] && [ -n "$R7" ] && [ "$R7" -gt "$EPOCHSECONDS" ]; then e=$R7
     elif [ -n "$R5" ] && [ "$R5" -gt "$EPOCHSECONDS" ]; then e=$R5
     else e=$((EPOCHSECONDS + 1800)); fi
@@ -380,7 +394,27 @@ guess_reset() {           # account message -> epoch when it should work again (
   printf '%s\n' $((e + RESET_MARGIN))
 }
 
-# ---------- folder trust (so no "trust this folder?" prompt blocks a switch) ----------
+# ---------- Claude's own config file ----------
+edit_config() {           # file jq-arguments… — change it safely, also while Claude is open on that account
+  # Claude locks the file with a folder "<file>.lock", reads it again, and renames a new file over it. So do we.
+  local gj=$1 lock="$1.lock" tmp="$1.claudefullpool.$$" i rc=1
+  shift
+  [ -f "$gj" ] && [ ! -L "$gj" ] || return 1
+  for ((i = 0; ; i++)); do
+    mkdir "$lock" 2>/dev/null && break
+    [ "$i" -lt 60 ] || return 1
+    if [ $((EPOCHSECONDS - $(stat -c %Y "$lock" 2>/dev/null || echo "$EPOCHSECONDS"))) -gt 15 ]; then
+      rmdir "$lock" 2>/dev/null                 # left over from a crash
+    fi
+    sleep 0.1
+  done
+  if jq "$@" "$gj" > "$tmp" 2>/dev/null && [ -s "$tmp" ]; then chmod 600 "$tmp" && mv -f "$tmp" "$gj" && rc=0; fi
+  rm -f "$tmp"
+  rmdir "$lock" 2>/dev/null
+  return "$rc"
+}
+
+# ---------- folder trust (so no "trust this folder?" question blocks an automatic switch) ----------
 trust_candidates() {      # folder -> the folder and its parents (Claude never stores trust for $HOME)
   local p home
   p=$(norm_path "$1"); home=$(norm_path "$HOME")
@@ -390,32 +424,28 @@ trust_candidates() {      # folder -> the folder and its parents (Claude never s
   done
 }
 
-is_trusted() {            # global-json folder
-  [ -f "$1" ] || return 1
-  local cands
-  cands=$(trust_candidates "$2" | jq -R . | jq -s -c .)
-  jq -e --argjson c "$cands" '. as $in | any($c[]; . as $p | ($in.projects[$p].hasTrustDialogAccepted // false) == true)' "$1" >/dev/null 2>&1
-}
-
-seed_trust() {            # account folder — copy folder trust from another account
-  local acct=$1 path dir gj i found="" tmp
+seed_trust() {            # account folder — what you accepted for a folder on one account counts on all of them
+  local acct=$1 path dir gj f i folders missing
+  local -a others=()
   path=$(norm_path "$2")
-  [ "$path" = "$(norm_path "$HOME")" ] && return 0
   dir=$(account_dir "$acct") || return 0
   gj=$(global_json "$dir")
   [ -f "$gj" ] || return 0
-  is_trusted "$gj" "$path" && return 0
   for i in "${!ACC_NAMES[@]}"; do
-    [ "${ACC_NAMES[$i]}" = "$acct" ] && continue
-    if is_trusted "$(global_json "${ACC_DIRS[$i]}")" "$path"; then found=${ACC_NAMES[$i]}; break; fi
+    f=$(global_json "${ACC_DIRS[$i]}")
+    [ "${ACC_NAMES[$i]}" != "$acct" ] && [ -f "$f" ] && others+=("$f")
   done
-  [ -n "$found" ] || return 0
-  scan_running
-  [ "${RUNNING[$(norm_path "$dir")]:-0}" -eq 0 ] || return 0     # never edit the config of an account that is running
-  tmp="$gj.claudepool.$$"
-  if jq --arg p "$path" '.projects = (.projects // {}) | .projects[$p] = ((.projects[$p] // {}) + {hasTrustDialogAccepted: true})' "$gj" > "$tmp" 2>/dev/null; then
-    chmod 600 "$tmp" && mv -f "$tmp" "$gj" && log_event "TRUST  $acct now trusts $(pretty_path "$path") (as $found does)"
+  [ ${#others[@]} -gt 0 ] || return 0
+  folders=$(trust_candidates "$path" | jq -R . | jq -s -c .)
+  missing=$(jq -c --argjson folders "$folders" --slurpfile others <(jq -c '{projects}' "${others[@]}" 2>/dev/null) '
+    [ $others[] as $o | $folders[] as $p
+      | ("hasTrustDialogAccepted", "hasClaudeMdExternalIncludesApproved", "hasClaudeMdExternalIncludesWarningShown") as $k
+      | select($o.projects[$p][$k] == true and .projects[$p][$k] != true) | [$p, $k] ] | unique' "$gj" 2>/dev/null)
+  [ -n "$missing" ] && [ "$missing" != "[]" ] || return 0
+  if edit_config "$gj" --argjson m "$missing" 'reduce $m[] as $x (.; .projects[$x[0]][$x[1]] = true)'; then
+    log_event "TRUST  $acct now trusts $(pretty_path "$path"), as your other accounts do"
+  else
+    log_event "WARN   could not tell $acct to trust $(pretty_path "$path") — Claude may ask"
   fi
-  rm -f "$tmp" 2>/dev/null
   return 0
 }

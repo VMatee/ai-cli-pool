@@ -1,0 +1,133 @@
+# claudefullpool: Claude Code on several accounts
+
+Install, login and all commands: see the [first page](../README.md). This page has the details.
+
+## The line at the bottom of Claude
+
+```
+acct1 (auto) │ 5h left 89% resets 18:40 │ week 2% used │ next: acct2 100% │ Opus 5.6 · ctx 29%
+```
+
+| Part | Meaning |
+|---|---|
+| `acct1` | the account of this window |
+| `(auto)` | how it switches: `auto`, `manual` or `fixed`; with `1,2` also the accounts: `(auto · acct1+acct2)` |
+| `5h left 89% resets 18:40` | what is left of the 5-hour quota, and when it is full again |
+| `week 2% used` | used of the weekly quota |
+| `next: acct2 100%` | where the conversation would go next |
+| `Opus 5.6 · ctx 29%` | the model, and how full the conversation is |
+
+## Switching
+
+| | Automatic | `manual` | `fix 1` |
+|---|---|---|---|
+| Starts on | the account with the most quota left | the same | account 1 |
+| At 95%, when an answer is finished | moves to an account with more left | stays | stays |
+| At the real limit | moves by itself | asks you | moves by itself |
+
+At a limit Claude closes and opens again on the next account with the same conversation. You see:
+
+```
+────────────────────────────────────────────────────────────
+ acct1 reached its usage limit (free again about 18:40).
+ Continuing the same conversation on acct2 (70% left).
+────────────────────────────────────────────────────────────
+ Starting in 5s — press Ctrl+C to stop here.
+```
+
+Claude then gets a message to check where the work stands and to go on from there.
+
+If all accounts are used up, you see a countdown to the first reset. Then it goes on by itself.
+To use another account earlier, log it in and type `claudefullpool switch 3` in a second terminal.
+
+An account whose login no longer works is skipped too, until you run `claudefullpool login` for it.
+
+## While Claude is running
+
+Inside Claude, type `!` first: `! claudefullpool status`, `! claudefullpool switch`, `! claudefullpool log`.
+Or use a second terminal. If several windows are open, `switch` shows them and you choose one.
+
+## Conversations
+
+All accounts share one list of conversations, so every account can go on with every conversation.
+
+```bash
+claudefullpool resume           # choose from the list
+claudefullpool resume <id>      # open one, from any folder (the id is shown when you close Claude)
+claudefullpool continue         # the last one in this folder
+```
+
+## Accounts
+
+`claudefullpool login 3` makes account 3 if it is new, logs it in and sets it up: yolo mode, the
+line at the bottom, automatic switching, your settings from account 1.
+
+**Another login for an account:** close its Claude windows, then `claudefullpool login 1`. Your
+conversations and settings stay. If the browser is signed in to another Claude account, open the
+link in a private window.
+
+**Rules it always keeps:**
+
+- Never an API key. `ANTHROPIC_API_KEY` and similar variables are removed before Claude starts.
+- An account with an API key, or with *paid extra usage* turned on, is never used.
+- Two accounts with the same login share one quota. `login` and `doctor` tell you.
+
+## Good to know
+
+- **"Trust this folder?"** Claude asks this once for each new folder, also in yolo mode. Choose
+  *Yes*. The answer then counts for all accounts, so it can't stop a switch.
+- **Don't start in your home folder.** There, Claude asks that question every time, and a switch would
+  wait for your answer.
+- Right after a switch the new account reads the whole conversation once. A long conversation costs
+  more quota at that moment; `/compact` makes it shorter.
+- The quota numbers are updated while a Claude window of that account is open. Claude.ai in the
+  browser uses the same quota, but that is only seen at the real limit.
+
+## Settings
+
+The file `pool.conf` is made at the first setup and explains every line. The most useful ones:
+
+| Setting | Normal value | What it does |
+|---|---|---|
+| `YOLO` | `1` | `1` = full permission, no questions. `0` = Claude asks. |
+| `SWITCH_AT` | `95` | move when an answer is finished and this much (%) is used. `off` = only at the real limit. |
+| `SWITCH_COUNTDOWN` | `5` | seconds before an automatic switch |
+
+## More commands
+
+| | |
+|---|---|
+| `claudefullpool fix 1` | start on account 1 and stay there until its real limit |
+| `claudefullpool reset 1` | forget that account 1 was used up (`reset all` = all accounts) |
+| `claudefullpool setup` | repair: puts the settings, hooks and the command back |
+| `claudefullpool add work ~/.claude-work` | an account with its own name and folder |
+| `claudefullpool --model sonnet` | options that it doesn't know go to Claude |
+
+## If something is wrong
+
+| Problem | What to do |
+|---|---|
+| Anything | `claudefullpool doctor` shows the problem and the command that repairs it |
+| It did not switch | `claudefullpool log 50` shows what happened |
+| "used up", but the account works again | `claudefullpool reset 1` |
+| "logged out" | `claudefullpool login 1` |
+| "Start claudefullpool from a normal terminal" | you typed it inside Claude; open a second terminal |
+
+## How it works
+
+1. It starts Claude with the config folder of the chosen account (`~/.claude`, `~/.claude-account2`, …).
+2. The script for the line at the bottom saves the quota numbers that Claude Code gives it.
+3. At a limit, Claude runs the hook `hooks/stop-failure.sh`. It notes when the account is free again,
+   leaves the id of the conversation, and closes Claude.
+4. `claudefullpool` chooses the next account and starts Claude with `--resume <id>`.
+5. `projects/` and `file-history/` of every account are links to `~/.claude`, so the conversation is there.
+
+| File | What it is |
+|---|---|
+| `claudefullpool` | the command |
+| `lib/common.sh` | shared code: choosing accounts, quota numbers, the no-API rule |
+| `hooks/` | the line at the bottom, and what Claude runs at a limit, after an answer and at the start |
+| `accounts.conf`, `pool.conf`, `state/` | your accounts, settings and quota numbers; they stay on your PC |
+| `tests/run-tests.sh` | tests with a fake Claude: no network, no quota, your accounts are not touched |
+
+Needs Linux with bash 5 or newer, `git`, `jq`, `rsync` and Claude Code 2.1.332 or newer.

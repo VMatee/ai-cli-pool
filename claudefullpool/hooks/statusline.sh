@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# claudepool status bar, used by every account in the pool.
+# claudefullpool status bar, used by every account in the pool.
 # Shows which account this window runs on and how much 5-hour quota it has left,
-# and saves the quota numbers so claudepool can pick the best account.
+# and saves the quota numbers so claudefullpool can pick the best account.
 . "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
 
 input=$(cat)
@@ -25,7 +25,7 @@ fi
 e=$'\e'; RST="$e[0m"; DIM="$e[2m"; BLD="$e[1m"; CY="$e[36m"; GR="$e[32m"; YL="$e[33m"; RD="$e[31m"
 
 line="${BLD}${CY}${acct:-account?}${RST}"
-[ -n "$CLAUDEPOOL_RUN_ID" ] && line+=" ${DIM}(${CLAUDEPOOL_MODE:-auto})${RST}"
+[ -n "$CLAUDEFULLPOOL_RUN_ID" ] && line+=" ${DIM}(${CLAUDEFULLPOOL_MODE:-auto})${RST}"
 
 if [ -n "$u5" ]; then
   U5=$u5 R5=$r5 UPD=$EPOCHSECONDS
