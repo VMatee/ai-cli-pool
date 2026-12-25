@@ -7,7 +7,7 @@ Install, login and all commands: see the [first page](../README.md). This page h
 | | Automatic | `manual` | `fix 1` |
 |---|---|---|---|
 | Starts on | the account with the most quota left | the same | account 1 |
-| At 95%, when an answer is finished | moves to an account with more left | stays | stays |
+| From 95% on, with your next message | moves to an account with more left | stays | stays |
 | At the real limit | moves by itself | asks you | moves by itself |
 
 At a limit Codex stays open and only the account behind it changes. You see it in the conversation:
@@ -26,6 +26,7 @@ If all accounts are used up:
 ```
 
 To use another account earlier, log it in and type `codexfullpool switch 3` in a second terminal.
+`switch` also works in the middle of an answer: the work goes on by itself.
 
 An account whose login no longer works is skipped too, until you run `codexfullpool login` for it.
 
@@ -100,5 +101,7 @@ browser is signed in to another ChatGPT account, open the link in a private wind
 | `codexfullpool.py` | the program |
 | `vendor/` | the Python package `websockets`, so that nothing has to be installed |
 | `config/config.toml` | the Codex settings for a new account |
+| `install.sh` | only for PCs that have the first version |
+| [`../tests/`](../tests/run.sh) | tests with the real Codex: no network, no quota, your accounts are not touched |
 
 Needs Linux (or macOS, not tested), `git`, Python 3.9 or newer and Codex 0.179.0 or newer.

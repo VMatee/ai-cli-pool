@@ -171,6 +171,9 @@ main() {
   fi
   if [ "$CODEX" = 1 ]; then
     ln -sfn "$ROOT/codexfullpool/codexfullpool" "$BIN/codexfullpool"
+    for t in codexfull codexfull1 codexfull2 codexfull3; do      # commands of the first version, if they lead nowhere now
+      if [ -L "$BIN/$t" ] && [ ! -e "$BIN/$t" ]; then rm -f "$BIN/$t"; fi
+    done
     ok "command ready: ${B}codexfullpool${N}"
     tools+=(codexfullpool)
   fi

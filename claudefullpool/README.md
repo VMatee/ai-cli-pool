@@ -22,7 +22,7 @@ acct1 (auto) │ 5h left 89% resets 18:40 │ week 2% used │ next: acct2 100% 
 | | Automatic | `manual` | `fix 1` |
 |---|---|---|---|
 | Starts on | the account with the most quota left | the same | account 1 |
-| At 95%, when an answer is finished | moves to an account with more left | stays | stays |
+| From 95% on, with your next message | moves to an account with more left | stays | stays |
 | At the real limit | moves by itself | asks you | moves by itself |
 
 At a limit Claude closes and opens again on the next account with the same conversation. You see:
@@ -35,10 +35,12 @@ At a limit Claude closes and opens again on the next account with the same conve
  Starting in 5s — press Ctrl+C to stop here.
 ```
 
-Claude then gets a message to check where the work stands and to go on from there.
+Claude then gets a message to check where the work stands and to go on from there. The model, the
+effort and plan mode stay as you chose them.
 
 If all accounts are used up, you see a countdown to the first reset. Then it goes on by itself.
 To use another account earlier, log it in and type `claudefullpool switch 3` in a second terminal.
+`switch` also works in the middle of an answer: the work goes on by itself.
 
 An account whose login no longer works is skipped too, until you run `claudefullpool login` for it.
 
@@ -90,7 +92,7 @@ The file `pool.conf` is made at the first setup and explains every line. The mos
 | Setting | Normal value | What it does |
 |---|---|---|
 | `YOLO` | `1` | `1` = full permission, no questions. `0` = Claude asks. |
-| `SWITCH_AT` | `95` | move when an answer is finished and this much (%) is used. `off` = only at the real limit. |
+| `SWITCH_AT` | `95` | when this much (%) is used, your next message goes to another account. `off` = only at the real limit. |
 | `SWITCH_COUNTDOWN` | `5` | seconds before an automatic switch |
 
 ## More commands
@@ -126,8 +128,9 @@ The file `pool.conf` is made at the first setup and explains every line. The mos
 |---|---|
 | `claudefullpool` | the command |
 | `lib/common.sh` | shared code: choosing accounts, quota numbers, the no-API rule |
-| `hooks/` | the line at the bottom, and what Claude runs at a limit, after an answer and at the start |
+| `hooks/` | the line at the bottom, and what Claude runs at the start, with your message, after an answer and at a limit |
 | `accounts.conf`, `pool.conf`, `state/` | your accounts, settings and quota numbers; they stay on your PC |
 | `tests/run-tests.sh` | tests with a fake Claude: no network, no quota, your accounts are not touched |
+| [`../tests/`](../tests/run.sh) | the same with the real Claude Code |
 
 Needs Linux with bash 5 or newer, `git`, `jq`, `rsync` and Claude Code 2.1.332 or newer.

@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # Stand-in for Claude Code in the offline tests. It records how it was started,
-# fires the same hooks real Claude would, then plays the next action listed in
-# $FAKE_DIR/plan (one line per start):
+# fires the same hooks real Claude would (with $FAKE_MODE: in that permission mode and
+# with low effort), then plays the next action listed in
+# $FAKE_DIR/plan (one line per start; it waits until it is stopped, or for $FAKE_WAIT seconds):
 #   limit  — a turn fails with a usage limit (StopFailure hook), then waits
 #   limitnow — the same, but the limit resets right away
 #   login  — a turn fails because the login no longer works
-#   stop   — the 5-hour use climbs to 96% (status bar), a turn ends normally (Stop hook), then waits
+#   stop 96 — a turn ends normally with 96% used, then the user sends $FAKE_MESSAGE, then waits
+#   stop 96 background — the same, but something still runs in the background
+#   stop 96 clear — the same, but the user has started a new conversation (/clear)
+#   work busy — waits in the middle of a turn: the user's message has no answer yet ("work idle": taken back with Esc)
 #   wait   — just waits (for "claudefullpool switch")
 #   quit   — exits normally
 trap 'kill "$SLEEPER" 2>/dev/null; exit 143' TERM
@@ -26,10 +30,24 @@ if [ "$1" = auth ]; then
 fi
 log="$FAKE_DIR/calls.log"
 n=$(( $(cat "$log" 2>/dev/null | wc -l) + 1 ))
+printf '%s\n' "${@: -1}" > "$FAKE_DIR/last-argument"
 printf '%s|%s|%s|%s\n' "$n" "${CLAUDE_CONFIG_DIR:-DEFAULT}" "${ANTHROPIC_API_KEY:+HAS_API_KEY}" "$*" >> "$log"
-action=$(sed -n "${n}p" "$FAKE_DIR/plan" 2>/dev/null)
+read -r action number more < <(sed -n "${n}p" "$FAKE_DIR/plan" 2>/dev/null)
 sid="sess-$n"
 hooks="$CLAUDEFULLPOOL_HOME/hooks"
+if [ -n "$FAKE_MODE" ]; then
+  sid="00000000-0000-4000-8000-00000000000$n"
+  mkdir -p "$HOME/.claude/projects/x"
+  printf '%s\n' '{"type":"permission-mode","permissionMode":"bypassPermissions"}' "{\"type\":\"permission-mode\",\"permissionMode\":\"$FAKE_MODE\"}" > "$HOME/.claude/projects/x/$sid.jsonl"
+  echo '{"effort":{"level":"low"}}' | "$hooks/statusline.sh" >/dev/null
+fi
+if [ "$action" = work ]; then
+  sid="00000000-0000-4000-8000-00000000000$n"
+  mkdir -p "$HOME/.claude/projects/x"
+  printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]}}' '{"type":"user","message":{"content":"next"}}' > "$HOME/.claude/projects/x/$sid.jsonl"
+  mkdir -p "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions"
+  echo "{\"status\": \"$number\"}" > "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions/$$.json"
+fi
 
 printf '{"hook_event_name":"SessionStart","session_id":"%s","cwd":"%s","source":"startup"}' "$sid" "$PWD" | "$hooks/session-start.sh"
 
@@ -44,12 +62,18 @@ case "$action" in
     printf '{"hook_event_name":"StopFailure","error":"authentication_failed","session_id":"%s","cwd":"%s","last_assistant_message":"Please run /login"}' "$sid" "$PWD" \
       | "$hooks/stop-failure.sh" ;;
   stop)
-    printf '{"rate_limits":{"five_hour":{"used_percentage":96,"resets_at":%s}}}' $(( $(date +%s) + 3600 )) \
+    tasks='[]'; [ "$more" != background ] || tasks='[{"id": "b1", "type": "shell", "status": "running"}]'
+    printf '{"hook_event_name":"Stop","session_id":"%s","cwd":"%s","stop_hook_active":false,"background_tasks":%s,"session_crons":[]}' "$sid" "$PWD" "$tasks" \
+      | "$hooks/stop.sh"
+    printf '{"rate_limits":{"five_hour":{"used_percentage":%s,"resets_at":%s}}}' "$number" $(( $(date +%s) + 3600 )) \
       | "$hooks/statusline.sh" >/dev/null
-    printf '{"hook_event_name":"Stop","session_id":"%s","cwd":"%s","stop_hook_active":false}' "$sid" "$PWD" \
-      | "$hooks/stop.sh" ;;
+    [ "$more" != clear ] || sid=another
+    jq -n --arg sid "$sid" --arg cwd "$PWD" --arg m "$FAKE_MESSAGE" '{hook_event_name: "UserPromptSubmit", session_id: $sid, cwd: $cwd, prompt: $m}' \
+      | "$hooks/prompt.sh" > "$FAKE_DIR/prompt-hook" &
+    wait "$!"
+    echo "$FAKE_MESSAGE" > "$FAKE_DIR/answered-here" ;;
 esac
 case "$action" in
-  limit|limitnow|login|stop|wait) sleep 20 & SLEEPER=$!; wait "$SLEEPER" ;;
+  limit|limitnow|login|stop|work|wait) sleep "${FAKE_WAIT:-20}" & SLEEPER=$!; wait "$SLEEPER" ;;
 esac
 exit 0

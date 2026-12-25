@@ -8,10 +8,10 @@ input=$(cat)
 load_accounts
 acct=$(current_account)
 
-IFS='|' read -r u5 r5 u7 r7 model ctx < <(jq -r '[
+IFS='|' read -r u5 r5 u7 r7 model ctx effort < <(jq -r '[
     .rate_limits.five_hour.used_percentage, .rate_limits.five_hour.resets_at,
     .rate_limits.seven_day.used_percentage, .rate_limits.seven_day.resets_at,
-    .model.display_name, .context_window.used_percentage
+    .model.display_name, .context_window.used_percentage, .effort.level
   ] | map(if . == null then "" else tostring end) | join("|")' <<<"$input" 2>/dev/null)
 u5=$(to_int "$u5"); u7=$(to_int "$u7"); ctx=$(to_int "$ctx")
 r5=$(to_epoch "$r5"); r7=$(to_epoch "$r7")
@@ -20,6 +20,9 @@ if [ -n "$acct" ]; then
   mkdir -p "$STATE_DIR/debug"
   printf '%s\n' "$input" > "$STATE_DIR/debug/statusline-$acct.json" 2>/dev/null
   if [ -n "$u5" ] || [ -n "$u7" ]; then save_usage "$acct" "$u5" "$r5" "$u7" "$r7"; fi
+fi
+if [ -n "$CLAUDEFULLPOOL_RUN_ID" ] && [ -n "$effort" ]; then      # the next account goes on with the same effort
+  printf '%s\n' "$effort" > "$STATE_DIR/runs/$CLAUDEFULLPOOL_RUN_ID.effort" 2>/dev/null
 fi
 
 e=$'\e'; RST="$e[0m"; DIM="$e[2m"; BLD="$e[1m"; CY="$e[36m"; GR="$e[32m"; YL="$e[33m"; RD="$e[31m"

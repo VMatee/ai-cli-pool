@@ -92,7 +92,7 @@ WAIT_POLL=30
 RESET_MARGIN=60          # seconds added to a reset time, to be safe
 SHARED_HOME="~/.claude"
 SHARED_DIRS="projects file-history"
-CONTINUE_PROMPT="The last turn was cut off by a limit of the account, which is solved now. First check where the work stands (git status, the files you were editing, anything that was running), then continue from where you stopped. If it was already finished, just say so."
+CONTINUE_PROMPT="The last turn was cut off, because the account reached a limit or was changed. It can go on now. First check where the work stands (git status, the files you were editing, anything that was running), then continue from where you stopped. If it was already finished, just say so."
 # shellcheck disable=SC1090
 [ -f "$CONF_FILE" ] && . "$CONF_FILE"
 SHARED_HOME=$(norm_path "$SHARED_HOME")
@@ -335,20 +335,22 @@ find_claude_pid() {       # the Claude process running this hook — only if cla
   return 1
 }
 
-stop_claude_later() {     # pid launcher-pid delay — SIGTERM is Claude's normal shutdown; SIGKILL only if it hangs
+stop_claude_later() {     # claude-pid launcher-pid delay run-id account
+  # The handoff file gets Claude's own last status: busy, idle or waiting. SIGTERM is Claude's normal shutdown; SIGKILL only if it hangs.
   setsid bash -c '
     sleep "$3"
     [ "$(ps -o ppid= -p "$1" 2>/dev/null | tr -d " ")" = "$2" ] || exit 0
+    if jq --slurpfile w "$5" ".status = \$w[0].status" "$4" > "$4.new" 2>/dev/null; then mv -f "$4.new" "$4"; else rm -f "$4.new"; fi
     kill -TERM "$1" 2>/dev/null
     for _ in $(seq 1 80); do kill -0 "$1" 2>/dev/null || exit 0; sleep 0.1; done
-    kill -KILL "$1" 2>/dev/null' _ "$1" "$2" "${3:-1.5}" </dev/null >/dev/null 2>&1 &
+    kill -KILL "$1" 2>/dev/null' _ "$1" "$2" "$3" "$STATE_DIR/handoff/$4.json" "$(account_dir "$5")/sessions/$1.json" </dev/null >/dev/null 2>&1 &
 }
 
-write_handoff() {         # run-id session reason from-account folder [to-account]
+write_handoff() {         # run-id session reason from-account folder [to-account] [message]
   mkdir -p "$STATE_DIR/handoff"
   local f="$STATE_DIR/handoff/$1.json"
-  jq -n --arg sid "$2" --arg reason "$3" --arg from "$4" --arg cwd "$5" --arg to "${6:-}" --argjson at "$EPOCHSECONDS" \
-    '{session_id: $sid, reason: $reason, from: $from, to: $to, cwd: $cwd, at: $at}' > "$f.tmp.$$" && mv -f "$f.tmp.$$" "$f"
+  jq -n --arg sid "$2" --arg reason "$3" --arg from "$4" --arg cwd "$5" --arg to "${6:-}" --arg message "${7:-}" --argjson at "$EPOCHSECONDS" \
+    '{session_id: $sid, reason: $reason, from: $from, to: $to, cwd: $cwd, message: $message, at: $at}' > "$f.tmp.$$" && mv -f "$f.tmp.$$" "$f"
 }
 
 pool_handoff() {          # session reason from-account folder — only acts inside a claudefullpool session
@@ -358,7 +360,25 @@ pool_handoff() {          # session reason from-account folder — only acts ins
     log_event "WARN   could not find the Claude process of run $CLAUDEFULLPOOL_RUN_ID — not switching"
     return 0
   fi
-  write_handoff "$CLAUDEFULLPOOL_RUN_ID" "$@" && stop_claude_later "$cpid" "$CLAUDEFULLPOOL_LAUNCHER_PID" 1.5
+  write_handoff "$CLAUDEFULLPOOL_RUN_ID" "$@" && stop_claude_later "$cpid" "$CLAUDEFULLPOOL_LAUNCHER_PID" 1.5 "$CLAUDEFULLPOOL_RUN_ID" "$3"
+}
+
+transcript() {            # conversation -> its file
+  [[ "$1" =~ ^[0-9a-fA-F-]{36}$ ]] && compgen -G "$SHARED_HOME/projects/*/$1.jsonl" | head -n 1
+}
+
+cut_off() {               # conversation last-status -> was Claude still working on it when it was stopped?
+  local f
+  [ "$2" != idle ] || return 1                  # it had finished, or the user had stopped it with Esc
+  f=$(transcript "$1")
+  [ -n "$f" ] || return 1
+  # Then the conversation ends with a message or a tool, not with an answer. "!" and local commands do not count.
+  grep -aE '"type": ?"(user|assistant)"' "$f" | tail -n 50 | jq -Rne '
+    def words: .message.content // "" | if type == "array" then map(.text? // "") | join(" ") else . end;
+    [ inputs | fromjson? | select((.type == "user" or .type == "assistant") and (.isSidechain | not))
+      | select(words | test("^<(bash|command|local-command)-|^Caveat:") | not) ] | last // {}
+    | if .type == "user" then words | startswith("[Request interrupted") | not
+      else any(.message.content[]?; .type? == "tool_use") end' >/dev/null
 }
 
 # ---------- when does a limit end? ----------

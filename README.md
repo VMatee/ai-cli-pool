@@ -108,7 +108,9 @@ repository. You don't have to do anything.
 Everything pushed to `main` reaches every user at their next start and runs without asking them.
 So, before every push:
 
-1. Run the tests: `claudefullpool/tests/run-tests.sh`.
+1. Run the tests. They use no quota and don't touch your accounts.
+   - `claudefullpool/tests/run-tests.sh` (half a minute): `claudefullpool`, the updates and the installer.
+   - `tests/run.sh` (about a minute): both tools with the real Claude Code and the real Codex.
 2. Never commit logins, `accounts.conf`, `pool.conf` or `state/`.
 
 `claudepool/` is only there for PCs that installed `claudefullpool` under its first name.

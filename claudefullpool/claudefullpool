@@ -140,6 +140,26 @@ filter_args() {           # KEEP = the user's options minus the first prompt and
   done
 }
 
+as_it_was() {             # conversation -> KEEP gets the permission mode and the effort that were chosen in the window
+  local mode="" effort f x yolo=$YOLO
+  local -a others=()
+  f=$(transcript "$1")
+  [ -z "$f" ] || mode=$(grep -a '"type":"permission-mode"' "$f" | tail -n 1 | jq -r '.permissionMode // empty' 2>/dev/null)
+  case "$mode" in
+    plan|acceptEdits|auto|default|manual|dontAsk)       # the user left yolo mode, so Claude must not go on in it
+      for x in "${KEEP[@]}"; do
+        if [ "$x" = --dangerously-skip-permissions ]; then yolo=1; else others+=("$x"); fi
+      done
+      KEEP=("${others[@]}")
+      [ "$yolo" != 1 ] || KEEP+=(--allow-dangerously-skip-permissions)      # still there with shift+tab
+      KEEP+=(--permission-mode "$mode") ;;
+    bypassPermissions)
+      ! has_flag --permission-mode "${KEEP[@]}" || KEEP+=(--permission-mode "$mode") ;;
+  esac
+  effort=$(cat "$STATE_DIR/runs/$CLAUDEFULLPOOL_RUN_ID.effort" 2>/dev/null)
+  case "$effort" in low|medium|high|xhigh|max) KEEP+=(--effort "$effort") ;; esac
+}
+
 restore_terminal() {      # only needed if Claude had to be killed hard
   [ -t 0 ] && stty sane 2>/dev/null
   [ -t 1 ] && printf '\e[?25h\e[?2004l\e[?1004l\e[?1000l\e[?1002l\e[?1003l\e[?1006l\e[<u\r\n'
@@ -149,7 +169,7 @@ restore_terminal() {      # only needed if Claude had to be killed hard
 hooks_ok() {              # config folder -> status bar + all hooks point at this claudefullpool, and yolo asks nothing
   jq -e --arg home "$POOL_HOME/hooks/" --arg yolo "$YOLO" '
     def has($ev): any((.hooks[$ev] // [])[] | (.hooks // [])[]; (.command // "") | contains($home));
-    ((.statusLine.command // "") | contains($home)) and has("Stop") and has("StopFailure") and has("SessionStart")
+    ((.statusLine.command // "") | contains($home)) and has("Stop") and has("StopFailure") and has("SessionStart") and has("UserPromptSubmit")
     and ($yolo != "1" or .skipDangerousModePermissionPrompt == true)
   ' "$1/settings.json" >/dev/null 2>&1
 }
@@ -168,6 +188,15 @@ hooks_ok_everywhere() {
     if [ -d "${ACC_DIRS[$i]}" ] && ! hooks_ok "${ACC_DIRS[$i]}"; then return 1; fi
   done
   return 0
+}
+add_new_hooks() {         # an update brought another hook: put it into the accounts that were set up before
+  local d
+  for d in "${ACC_DIRS[@]}"; do
+    [ -d "$d" ] && ! hooks_ok "$d" || continue
+    jq -e --arg home "$POOL_HOME/hooks/" '(.statusLine.command // "" | contains($home)) and (.hooks.StopFailure // [] | tostring | contains($home))' \
+      "$d/settings.json" >/dev/null 2>&1 || return 1
+    install_hooks "$d" >/dev/null || return 1
+  done
 }
 
 with_pick_lock() {        # run a command while holding the pick lock (two terminals starting together)
@@ -209,7 +238,7 @@ problem_text() {          # account reason -> what happened, for the user
   case "$2" in
     limit)     lu=$(limited_until "$1"); echo "$1 reached its usage limit${lu:+ (free again about $(fmt_time "$lu"))}" ;;
     login)     echo "$1 is logged out. Log it in again later: claudefullpool login $(short "$1")" ;;
-    proactive) echo "$1 is almost used up" ;;
+    early)     echo "$1 is almost used up" ;;
     *)         echo "Leaving $1, as you asked" ;;
   esac
 }
@@ -271,6 +300,7 @@ stand_by() {              # [account] [conversation] — wait until an account (
     [ -z "$PICK" ] || break
     if [ "${PICK_WAIT_UNTIL:-none}" != "$told" ]; then
       told=${PICK_WAIT_UNTIL:-none} what="All accounts are" out=""
+      [ -z "$sid" ] || save_run "$sid" "${LAST_ACCT:-}" true
       if [ -n "$only" ]; then what="$only is"; elif [ -n "$CLAUDEFULLPOOL_ONLY" ] && [[ "$CLAUDEFULLPOOL_ONLY" != *" "* ]]; then what="$CLAUDEFULLPOOL_ONLY is"; fi
       for a in ${only:-"${ACC_NAMES[@]}"}; do
         in_group "$a" && [ -f "$STATE_DIR/limited/$a" ] && [ "$(limited_reason "$a")" = login ] && out=$a
@@ -284,7 +314,6 @@ stand_by() {              # [account] [conversation] — wait until an account (
         log_event "WAIT   no account can be used right now  run=$CLAUDEFULLPOOL_RUN_ID"
       fi
       [ -z "$out" ] || warn "$out is logged out. Log it in again in another terminal: claudefullpool login $(short "$out")"
-      [ -z "$sid" ] || save_run "$sid" "${LAST_ACCT:-}" true
     fi
     waited=0
     while [ "$STOPPED" = 0 ] && [ ! -f "$hf" ] && [ "$waited" -lt "$WAIT_POLL" ] && [ "$EPOCHSECONDS" -lt "${PICK_WAIT_UNTIL:-9999999999}" ]; do
@@ -376,15 +405,14 @@ ask_what_to_do() {        # from reason conversation -> ASK_CHOICE = switch | wa
 }
 
 run_cleanup() {
-  rm -f "$STATE_DIR/runs/$CLAUDEFULLPOOL_RUN_ID.json" "$STATE_DIR/handoff/$CLAUDEFULLPOOL_RUN_ID.json" 2>/dev/null
+  rm -f "$STATE_DIR/runs/$CLAUDEFULLPOOL_RUN_ID".{json,done,effort} "$STATE_DIR/handoff/$CLAUDEFULLPOOL_RUN_ID.json" 2>/dev/null
   rm -f "$STATE_DIR"/claims/*."$$" 2>/dev/null
   return 0
 }
 
 conversation_folder() {   # conversation -> the folder it belongs to (Claude finds it only from there)
   local f
-  [[ "$1" =~ ^[0-9a-fA-F-]{36}$ ]] || return 1
-  f=$(compgen -G "$SHARED_HOME/projects/*/$1.jsonl" | head -n 1)
+  f=$(transcript "$1")
   [ -n "$f" ] && jq -rn 'first(inputs | .cwd | strings)' "$f" 2>/dev/null
 }
 
@@ -405,7 +433,7 @@ check_accounts() {        # stop if none of the chosen accounts can be used; say
 
 cmd_run() {               # claude-args...
   local -a user_args=("$@") args=()
-  local acct="" to="$FIX_ACCT" resume_sid="" reason="" from="" exclude="" rc=0 hf problem folder
+  local acct="" to="$FIX_ACCT" resume_sid="" reason="" from="" status="" exclude="" message="" rc=0 hf problem folder
 
   if [ -n "${CLAUDECODE:-}" ] && ! has_flag -p "${user_args[@]}" && ! has_flag --print "${user_args[@]}"; then
     die "Start claudefullpool from a normal terminal window, not inside Claude. (Inside Claude you can use:  ! claudefullpool status  /  log  /  switch)"
@@ -418,7 +446,7 @@ cmd_run() {               # claude-args...
     [ -z "$problem" ] || warn "Yolo mode does not work here: $problem"
   fi
   clean_env
-  hooks_ok_everywhere || warn "Some accounts are missing the claudefullpool hooks — run: claudefullpool setup"
+  hooks_ok_everywhere || add_new_hooks || warn "Some accounts are missing the claudefullpool hooks — run: claudefullpool setup"
   mkdir -p "$STATE_DIR"/{handoff,runs,usage,limited,claims}
 
   export CLAUDEFULLPOOL_RUN_ID
@@ -429,6 +457,10 @@ cmd_run() {               # claude-args...
   [ "$MANUAL" = 0 ] || CLAUDEFULLPOOL_MODE="manual"
   [ -n "$GROUP_TXT" ] && CLAUDEFULLPOOL_MODE+=" · $GROUP_TXT"
   if has_flag -p "${user_args[@]}" || has_flag --print "${user_args[@]}"; then export CLAUDEFULLPOOL_PRINT_MODE=1; fi
+  export CLAUDEFULLPOOL_EARLY=""             # 1 = move before the real limit is reached (hooks/prompt.sh)
+  if [ -z "$FIX_ACCT" ] && [ "$MANUAL" = 0 ] && [ -z "${CLAUDEFULLPOOL_PRINT_MODE:-}" ] && [[ "$SWITCH_AT" =~ ^[0-9]+$ ]]; then
+    CLAUDEFULLPOOL_EARLY=1
+  fi
   trap run_cleanup EXIT
 
   if [ "${user_args[0]:-}" = --resume ] && folder=$(conversation_folder "${user_args[1]:-}") && [ -d "$folder" ] \
@@ -460,8 +492,9 @@ cmd_run() {               # claude-args...
       args=("${user_args[@]}")
     else
       filter_args "${user_args[@]}"
+      as_it_was "$resume_sid"
       args=("${KEEP[@]}" --resume "$resume_sid")
-      case "$reason" in limit|login) args+=("$CONTINUE_PROMPT") ;; esac
+      [ -z "$message" ] || args+=(-- "$message")
     fi
     if [ "$YOLO" = 1 ] && ! has_flag --dangerously-skip-permissions "${args[@]}" && ! has_flag --permission-mode "${args[@]}"; then
       args=(--dangerously-skip-permissions "${args[@]}")
@@ -480,11 +513,13 @@ cmd_run() {               # claude-args...
       fi
       return "$rc"
     fi
-    IFS='|' read -r resume_sid reason from to < <(jq -r '[.session_id, .reason, .from, .to] | map(. // "") | join("|")' "$hf")
+    IFS='|' read -r resume_sid reason from to status < <(jq -r '[.session_id, .reason, .from, .to, .status] | map(. // "") | join("|")' "$hf")
+    message=$(jq -r '.message // empty' "$hf")
     rm -f "$hf"
     if [ -z "$resume_sid" ]; then warn "A switch was requested, but no conversation id was recorded."; return "$rc"; fi
     case "$reason" in
       limit|login)
+        message=$CONTINUE_PROMPT
         if [ "$MANUAL" = 1 ]; then
           ask_what_to_do "$from" "$reason" "$resume_sid" >&2
           case "$ASK_CHOICE" in
@@ -494,10 +529,11 @@ cmd_run() {               # claude-args...
           esac
           continue
         fi ;;
-      *) exclude=$from ;;
+      *) exclude=$from
+         [ -n "$message" ] || ! cut_off "$resume_sid" "$status" || message=$CONTINUE_PROMPT ;;
     esac
     if announce_switch "$from" "$reason" "$exclude" "$to" >&2; then
-      countdown "$SWITCH_COUNTDOWN" "$resume_sid" >&2 || return 130
+      [ "$reason" = early ] || countdown "$SWITCH_COUNTDOWN" "$resume_sid" >&2 || return 130
     fi
   done
 }
@@ -551,7 +587,7 @@ cmd_switch() {            # [account] [session] — move a running conversation 
     cpid=$(pgrep -P "$lp" 2>/dev/null | head -n1)
     [ -n "$cpid" ] && [ -n "$sid" ] || die "Could not find the Claude process of $run."
     write_handoff "$run" "$sid" manual "$acct" "$cwd" "$to"
-    stop_claude_later "$cpid" "$lp" 1
+    stop_claude_later "$cpid" "$lp" 1 "$run" "$acct"
   fi
   log_event "MANUAL moved from $acct to $to  run=$run"
   info "Moving this conversation from $acct to $to. Claude opens it there in a moment."
@@ -647,7 +683,7 @@ cmd_doctor() {
   if [ "$YOLO" != 1 ]; then say "  $WRN yolo mode is switched off in $(pretty_path "$CONF_FILE")"
   elif [ -n "$v" ]; then say "  $BAD yolo mode: $v"; issues=$((issues + 1))
   else say "  $OK yolo mode: full permission, no questions"; fi
-  say "  ${D}hooks last ran: Stop $(seen_ago Stop) · SessionStart $(seen_ago SessionStart) · StopFailure $(seen_ago StopFailure)${N}"
+  say "  ${D}hooks last ran: UserPromptSubmit $(seen_ago UserPromptSubmit) · Stop $(seen_ago Stop) · SessionStart $(seen_ago SessionStart) · StopFailure $(seen_ago StopFailure)${N}"
   scan_running
   for i in "${!ACC_NAMES[@]}"; do
     a=${ACC_NAMES[$i]}; dir=${ACC_DIRS[$i]}; gj=$(global_json "$dir"); s="$dir/settings.json"
@@ -726,7 +762,7 @@ backup_file() {           # file label
 
 other_copies() {          # settings.json -> the hook folders of other copies of this tool on this PC, as JSON
   jq -r '[.statusLine.command, (.hooks // {} | .[][]? | .hooks[]?.command)] | .[] | strings' "$1" 2>/dev/null \
-    | grep -oE '[^" ][^"]*/hooks/(statusline|stop-failure|stop|session-start)\.sh' | sed 's|[^/]*$||' | sort -u | while read -r d; do
+    | grep -oE '[^" ][^"]*/hooks/(statusline|stop-failure|stop|session-start|prompt)\.sh' | sed 's|[^/]*$||' | sort -u | while read -r d; do
         [ "$d" != "$POOL_HOME/hooks/" ] || continue
         if [ -f "${d%hooks/}accounts.conf" ] || [ ! -d "$d" ]; then printf '%s\n' "$d"; fi      # no folder: a copy that was moved or removed
       done | jq -R . | jq -s -c .
@@ -751,6 +787,7 @@ install_hooks() {         # config folder
       | .hooks = (.hooks // {})
       | put("StopFailure"; "stop-failure.sh")
       | put("Stop"; "stop.sh")
+      | put("UserPromptSubmit"; "prompt.sh")
       | put("SessionStart"; "session-start.sh")
       | if $yolo then .skipDangerousModePermissionPrompt = true else . end
     ' "$s" > "$tmp"; then
@@ -839,7 +876,7 @@ take_over() {             # an older "claudepool" on this PC: go on with its acc
     cp "$old/pool.conf" "$CONF_FILE"          # only if a setting was changed; else the new defaults are better
   fi
   for f in usage limited pool.log; do
-    [ ! -e "$old/state/$f" ] || cp -rn "$old/state/$f" "$STATE_DIR/"
+    [ ! -e "$old/state/$f" ] || rsync -a --ignore-existing "$old/state/$f" "$STATE_DIR/"
   done
   info "Took over the accounts and settings of the older claudepool in $(pretty_path "$old")."
 }

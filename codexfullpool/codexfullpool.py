@@ -48,10 +48,11 @@ YOLO_CONFIG = ["-c", 'approval_policy="never"', "-c", 'sandbox_mode="danger-full
 # No questions that would block an automatic start: "update Codex?" and "switch to a cheaper model?"
 QUIET = ["-c", "check_for_update_on_startup=false", "-c", "notice.hide_rate_limit_model_nudge=true"]
 INIT = {"clientInfo": {"name": "codexfullpool", "version": "1"}, "capabilities": {"experimentalApi": True}}
-CONTINUE = ("The last turn was cut off by a limit of the account, which is solved now. First check where the work "
-            "stands (git status, the files you were editing, anything that was running), then continue from "
-            "where you stopped. If it was already finished, just say so.")
+CONTINUE = ("The last turn was cut off, because the account reached a limit or was changed. It can go on now. "
+            "First check where the work stands (git status, the files you were editing, anything that was running), "
+            "then continue from where you stopped. If it was already finished, just say so.")
 LIMIT, LOGGED_OUT = "reached its usage limit", "is logged out"      # why another account has to go on
+MOVED = "network permission was revoked"        # Codex's own words when the account changes while it waits for an answer
 
 COLOR = sys.stdout.isatty()
 B, D, RED, GRN, YEL, CYN, N = (("\033[1m", "\033[2m", "\033[31m", "\033[32m", "\033[33m", "\033[36m", "\033[0m")
@@ -448,7 +449,7 @@ class Stopped(NamedTuple):
     """A turn that another account has to continue."""
     link: Link
     turn: str
-    problem: str                                # LIMIT or LOGGED_OUT
+    problem: str                                # LIMIT, LOGGED_OUT or MOVED
 
 
 class Session:
@@ -457,7 +458,10 @@ class Session:
         self.run = f"{datetime.now():%Y%m%d-%H%M%S}-{os.getpid()}"
         self.used = None            # % of the 5-hour quota used, as last reported by the running session
         self.not_before = {}        # account -> it hit its limit; do not use it before this time
+        self.changing = asyncio.Lock()
+        self.target = start         # the account in use, or the one it is changing to
         self.turn_on = {}           # conversation -> the account its current turn started on
+        self.working = set()        # conversations with a turn that has not ended
         self.children = set()       # conversations of sub-agents: the main conversation takes care of them
         self.typed_in = set()       # conversations the user wrote in, so never a sub-agent
         self.cut_off = {}           # conversation -> Stopped: to be continued as soon as an account can be used
@@ -477,11 +481,13 @@ class Session:
         login = read_login(n)
         if not login:
             raise RuntimeError(f"{acct(n)} is not logged in")
-        await self.rpc.call("account/login/start", {
-            "type": "chatgptAuthTokens", "accessToken": login.token, "chatgptAccountId": login.account_id})
-        if n != self.active:
-            self.used = None
-        self.active, self.token = n, login.token
+        async with self.changing:
+            self.target = n
+            await self.rpc.call("account/login/start", {
+                "type": "chatgptAuthTokens", "accessToken": login.token, "chatgptAccountId": login.account_id})
+            if n != self.active:
+                self.used = None
+            self.active, self.token = n, login.token
         self.save()
 
     def accounts(self):
@@ -558,7 +564,7 @@ class Session:
         log(f"MANUAL moved from {acct(leaving)} to {acct(wanted)}  run={self.run}")
         for link, thread in self.open_links():
             await link.tell(thread, f"now using {acct(wanted)}, as you asked.")
-        if self.cut_off:
+        if not self.only_moved():
             self.start_recovery(using=wanted)
         return f"Moved from {acct(leaving)} to {acct(wanted)}. The conversation stays open."
 
@@ -568,8 +574,10 @@ class Session:
     # ---- when an account can not go on ----
 
     def account_problem(self, thread, error):
-        """LIMIT or LOGGED_OUT if the turn failed because of the account, else None."""
+        """LIMIT, LOGGED_OUT or MOVED if the turn failed because of the account, else None."""
         kind, n = error.get("codexErrorInfo"), self.turn_on.get(thread, self.active)
+        if MOVED in str(error.get("message")):
+            return MOVED
         if kind == "usageLimitExceeded":
             return LIMIT
         if n in self.dead or "unauthorized" in f"{kind} {error.get('message')}".lower():
@@ -589,6 +597,10 @@ class Session:
         self.save()
         if not self.recovery or self.recovery.done():
             self.start_recovery()
+
+    def only_moved(self):
+        """Was nothing cut off, except by a change of the account?"""
+        return all(stopped.problem == MOVED for stopped in self.cut_off.values())
 
     def start_recovery(self, using=None):
         if self.recovery and not self.recovery.done():
@@ -610,26 +622,30 @@ class Session:
     async def recover(self, using=None):
         """Find an account with quota, now or after standing by, then continue what was cut off."""
         failures = 0
-        while True:
+        while self.cut_off:
             try:
-                if using is None:
+                if using is None and not self.only_moved():
                     using = await self.find_quota()
                     if using is None:
                         return
-                await self.use(using)
-                break
+                if using is not None:
+                    await self.use(using)
             except (RuntimeError, OSError, asyncio.TimeoutError) as error:
                 log(f"ERROR  could not move to {acct(using) if using else 'another account'}: {error}")
                 failures += 1
                 using = None
                 await asyncio.sleep(min(60, 5 * failures))
-        waiting, self.cut_off = self.cut_off, {}
-        self.save()
-        for thread, (link, _, _) in waiting.items():
-            log(f"CONTINUE on {acct(self.active)}  [conversation {thread}]")
-            await link.server.send(json.dumps({"id": f"codexfullpool-continue-{thread}", "method": "turn/start", "params": {
-                "threadId": thread, **({"model": link.models[thread]} if link.models.get(thread) else {}),
-                "input": [{"type": "text", "text": CONTINUE, "text_elements": []}]}}))
+                continue
+            using = None
+            async with self.changing:           # not before a change of the account is complete
+                waiting, self.cut_off = self.cut_off, {}
+            self.save()
+            for thread, (link, _, _) in waiting.items():
+                log(f"CONTINUE on {acct(self.active)}  [conversation {thread}]")
+                await link.server.send(json.dumps({
+                    "id": f"codexfullpool-continue-{thread}", "method": "turn/start", "params": {
+                        "threadId": thread, **({"model": link.models[thread]} if link.models.get(thread) else {}),
+                        "input": [{"type": "text", "text": CONTINUE, "text_elements": []}]}}))
 
     async def show_all(self, text):
         for thread, (link, turn, _) in list(self.cut_off.items()):
@@ -642,7 +658,7 @@ class Session:
         quotas = await read_quotas(numbers)
         here = quotas.get(leaving)
         problem = next((stopped.problem for thread, stopped in self.cut_off.items()
-                        if self.turn_on.get(thread, leaving) == leaving), None)
+                        if stopped.problem != MOVED and self.turn_on.get(thread, leaving) == leaving), None)
         if not problem and isinstance(here, Quota) and not here.free_at:
             return leaving                      # a late failure from an account that was already left
         if problem == LIMIT:
@@ -714,8 +730,8 @@ class Session:
             best, _ = best_account(quotas, self.not_before)
             if best is None or self.active != leaving or self.cut_off:
                 return
-            if not used_up and quotas[best].left <= 100 - used:
-                return
+            if not used_up and (quotas[best].left <= 100 - used or self.working):
+                return                          # with the next message on its way already, move after its answer
             await self.use(best)
             log(f"SWITCH {acct(leaving)} {'hit its limit in a sub-agent' if used_up else f'has used {used}%'} "
                 f"→ {acct(best)} ({quotas[best].left}% left)")
@@ -796,6 +812,7 @@ class Session:
             elif method == "turn/start":
                 link.current = params.get("threadId")
                 self.typed_in.add(link.current)
+                self.working.add(link.current)
                 self.children.discard(link.current)
                 if params.get("model"):
                     link.models[params["threadId"]] = params["model"]
@@ -822,8 +839,8 @@ class Session:
             thread, error = params.get("threadId"), turn_error(msg)
             problem = self.account_problem(thread, error) if error else None
             if problem:                         # Codex would offer to buy more usage; say it in our words instead
-                error.update(codexErrorInfo="other", additionalDetails=None,
-                             message=f"{acct(self.turn_on.get(thread, self.active))} {problem}.")
+                error.update(codexErrorInfo="other", additionalDetails=None, message=f"Continuing on {acct(self.target)}."
+                             if problem == MOVED else f"{acct(self.turn_on.get(thread, self.active))} {problem}.")
                 raw = json.dumps(msg)
             elif isinstance(msg.get("result"), dict) and msg["result"].get("rateLimitUpsell"):
                 raw = json.dumps({**msg, "result": {**msg["result"], "rateLimitUpsell": None}})
@@ -854,6 +871,9 @@ class Session:
             self.children.add(params["threadId"])               # started by another turn: a sub-agent
         if method == "turn/started":
             self.turn_on[params["threadId"]] = self.active
+            self.working.add(params["threadId"])
+        elif method == "turn/completed":
+            self.working.discard(params["threadId"])
         elif method == "account/rateLimits/updated":
             window = (params.get("rateLimits") or {}).get("primary") or {}
             if window.get("usedPercent") is not None and (window.get("windowDurationMins") or 0) <= 1440:
@@ -948,8 +968,7 @@ async def account_to_start(allowed, options):
             continue
         if first:
             what = f"{acct(allowed[0])} is" if len(allowed) == 1 else "All accounts are"
-            info(f"{what} used up. The first quota is back about {clock(soonest)}. "
-                 "Standing by, then it starts by itself — Ctrl+C to quit.")
+            info(f"{what} used up. Standing by until about {B}{clock(soonest)}{N}, then this starts by itself — Ctrl+C to quit.")
             log(f"WAIT   until about {clock(soonest)} before starting")
             first = False
         end = time.time() + nap(soonest)
