@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# codexfullpool: gets the latest version from GitHub, then runs codexfullpool.py. "codexfullpool help" shows the commands.
+# codexfullpool: looks for a new version on GitHub, then runs codexfullpool.py. "codexfullpool help" shows the commands.
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 DIR=$(dirname "$SELF")
 
@@ -11,7 +11,7 @@ case "${1:-}" in
     [ "$rc" -ne 1 ]; exit ;;
   *)
     if [ -z "${POOL_UPDATED:-}" ] && [ -z "${POOL_NO_UPDATE:-}" ] && [ -z "${CODEXFULLPOOL_RUN:-}" ]; then
-      "$DIR/../update.sh"
+      "$DIR/../update.sh" start
       [ $? -eq 10 ] && POOL_UPDATED=1 exec "$SELF" "$@"
     fi ;;
 esac

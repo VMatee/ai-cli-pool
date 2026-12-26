@@ -15,7 +15,7 @@ import time
 import traceback
 from pathlib import Path
 
-from bench import Claude, Codex, Terminal, soon
+from bench import Claude, Codex, soon
 
 SCENARIOS = {"claude": {}, "codex": {}}
 
@@ -33,9 +33,9 @@ def scenario(accounts=2, only=("claude", "codex")):
 @scenario()
 def yolo_and_switch(pc):
     window = pc.open()
-    pc.check("starts on the account with the most quota", re.search(r"Starting \w+ on acct1", window.printed()))
+    pc.check("starts on the account with the most quota", pc.starts_on(1, window))
     outside = pc.root / "outside-the-project"
-    window.type(f"RUNSHELL: touch {outside}")
+    window.type(f"RUNSHELL: echo yes > '{outside.as_posix()}'")
     pc.check("answers", window.see("ANSWER-FROM-acct-1"))
     pc.check("yolo: a command outside the project ran without a question", outside.exists())
     pc.quota(1, used=100)
@@ -81,7 +81,7 @@ def only_1(pc):
     pc.quota(1, used=20, reset=17)
     pc.quota(2, used=0)
     window = pc.open("1")
-    pc.check("starts on acct1 although acct2 has more left", re.search(r"Starting \w+ on acct1", window.printed()))
+    pc.check("starts on acct1 although acct2 has more left", pc.starts_on(1, window))
     window.type("first")
     window.see("ANSWER-FROM-acct-1")
     window.wait(1)
@@ -213,14 +213,16 @@ def switch_while_it_works(pc):
 @scenario()
 def switch_after_esc(pc):
     window = pc.open()
-    pc.quota(1, delay=5)
+    pc.quota(1, delay=8)
     window.type("do not do this")
-    window.wait(1)
+    window.see("esc to interrupt")
+    window.wait(0.5)
     window.key("esc")
+    pc.check("Esc stops it", soon(lambda: "esc to interrupt" not in window.shown(), 5, window))
     window.wait(1)
     pc.run("switch", "2")
     pc.check("switch 2", soon(lambda: "on acct2 (auto)" in pc.run("status"), 20, window))
-    window.wait(6)
+    window.wait(9)
     pc.check("a message that was taken back is not sent again", pc.requests(2) == 0)
 
 
@@ -314,7 +316,7 @@ def resume_and_continue(pc):
     window = pc.open("2", *again, folder=elsewhere)
     pc.check("resume <id> works from another folder", window.see("remember me"))
     outside = pc.root / "outside-the-project"
-    window.type(f"RUNSHELL: touch {outside}")
+    window.type(f"RUNSHELL: echo yes > '{outside.as_posix()}'")
     pc.check("on acct2", window.see("ANSWER-FROM-acct-2"))
     pc.check("in yolo mode", outside.exists())
     window.wait(1)
@@ -384,9 +386,7 @@ def no_question_about_the_other_account(pc):
     window.wait(1)
     again = pc.leave(window)
     conversations = list(pc.home.glob(".claude/projects/*/*.jsonl"))
-    plain = Terminal([str(pc.bin / "claude"), "--resume", conversations[0].stem],
-                     {**pc.env, "CLAUDE_CONFIG_DIR": str(pc.folder(2))}, str(pc.project))
-    pc.windows.append(plain)
+    plain = pc.terminal([pc.program_file, "--resume", conversations[0].stem], {**pc.env, "CLAUDE_CONFIG_DIR": str(pc.folder(2))})
     pc.check("Claude alone does ask (if not, this test shows nothing)", plain.see("belongs to another account", seconds=15))
     plain.key("esc")
     plain.ended()
@@ -568,7 +568,7 @@ def trust_while_the_other_account_is_open(pc):
     other = pc.home / "other-project"
     other.mkdir()
     config = json.loads(pc.config(2).read_text())
-    config["projects"] = {str(other): {"hasTrustDialogAccepted": True}}
+    config["projects"] = {pc.key(other): {"hasTrustDialogAccepted": True}}
     pc.config(2).write_text(json.dumps(config))
     second = pc.open("2", folder=other)
     second.type("other work")
@@ -583,7 +583,7 @@ def trust_while_the_other_account_is_open(pc):
     pc.leave(second)
     config = json.loads(pc.config(2).read_text())
     trusted = [path for path, project in config["projects"].items() if project.get("hasTrustDialogAccepted")]
-    pc.check("acct2 trusts both folders", {str(other), str(pc.project)} <= set(trusted) and "oauthAccount" in config, trusted)
+    pc.check("acct2 trusts both folders", {pc.key(other), pc.key(pc.project)} <= set(trusted) and "oauthAccount" in config, trusted)
     pc.check("no lock is left", not list(pc.folder(2).glob("*.lock")))
 
 
@@ -613,9 +613,8 @@ def message_during_an_early_switch(pc):
 @scenario(only="codex")
 def old_conversation(pc):
     """A conversation made with plain codex, not in yolo mode."""
-    plain = Terminal([os.environ["PROGRAM"], "--no-daemon", "-c", "check_for_update_on_startup=false", "-s", "read-only",
-                      "-a", "on-request"], {**pc.env, "CODEX_HOME": str(pc.folder(2))}, str(pc.project))
-    pc.windows.append(plain)
+    plain = pc.terminal([pc.program_file, "--no-daemon", "-c", "check_for_update_on_startup=false", "-s", "read-only",
+                         "-a", "on-request"], {**pc.env, "CODEX_HOME": str(pc.folder(2))})
     plain.see(*pc.ready, "trust")
     if "trust" in plain.shown().lower():
         plain.key("enter")
@@ -632,7 +631,7 @@ def old_conversation(pc):
             window.type(first)
             window.wait(2)
         outside = pc.root / f"proof-{len(first)}"
-        window.type(f"RUNSHELL: touch {outside}")
+        window.type(f"RUNSHELL: echo yes > '{outside.as_posix()}'")
         pc.check(f"{name} is in yolo mode", soon(outside.exists, 20, window))
 
 
@@ -739,17 +738,18 @@ def server_down_while_standing_by(pc):
 def doctor(pc):
     pc.login(3, who=2)
     said = pc.run("doctor")
-    pc.check("Codex confirms yolo mode", "✓ yolo mode" in said, said)
+    pc.check("Codex confirms yolo mode", "yolo mode: full permission" in said, said)
+    pc.check("only one thing is wrong", "1 thing(s) to fix" in said and "Traceback" not in said, said)
     pc.check("finds two accounts with the same login", "the same login as another account" in said, said)
 
 
-if __name__ == "__main__":
+def main(**kinds):
     chosen = SCENARIOS[sys.argv[1]]
     if len(sys.argv) < 3:
         print(*chosen)
     else:
         number, play = chosen[sys.argv[2]]
-        pc = (Claude if sys.argv[1] == "claude" else Codex)(number)
+        pc = kinds[sys.argv[1]](number)
         try:
             play(pc)
         except Exception:
@@ -757,3 +757,7 @@ if __name__ == "__main__":
             print("  FAIL stopped")
         finally:
             pc.close()
+
+
+if __name__ == "__main__":
+    main(claude=Claude, codex=Codex)

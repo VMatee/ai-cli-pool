@@ -136,4 +136,5 @@ The file `pool.conf` is made at the first setup and explains every line. The mos
 | `tests/run-tests.sh` | tests with a fake Claude: no network, no quota, your accounts are not touched |
 | [`../tests/`](../tests/run.sh) | the same with the real Claude Code |
 
-Needs Linux with bash 5 or newer, `git`, `jq`, `rsync` and Claude Code 2.1.332 or newer.
+Needs Linux with bash 5 or newer, `git`, `jq`, `rsync` and Claude Code 2.1.332 or newer. The Windows
+version has its own folder: see the [Windows guide](../windows/README.md).

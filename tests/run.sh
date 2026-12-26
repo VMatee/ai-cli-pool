@@ -12,6 +12,7 @@ cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" || exit 1
 unset ${!CLAUDE*} ${!CODEX*} ${!ANTHROPIC*} ${!OPENAI*} ${!POOL_*}
 if [ $# -eq 0 ]; then ./run.sh claude & ./run.sh codex; a=$?; wait $!; exit $((a + $?)); fi
 tool=$1; shift
+play=${SCENARIOS:-$PWD/scenarios.py}      # ../windows/tests/run.sh plays the same with the Windows version
 export PROGRAM; PROGRAM=$(readlink -f "${PROGRAM:-$(command -v "$tool")}")
 [ -x "$PROGRAM" ] || { echo "$tool is not installed." >&2; exit 1; }
 
@@ -31,12 +32,21 @@ trap 'rm -rf "$WORK"' EXIT
   openssl req -newkey rsa:2048 -nodes -subj /CN=localhost -keyout server.key -out server.csr
   openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 9 -extfile extensions -out server.pem ) 2>/dev/null
 
-[ $# -gt 0 ] || set -- $("$python" -B scenarios.py "$tool")
+if [ -n "${SCENARIOS:-}" ]; then         # a Python that pretends to run on Windows
+  "$python" -m venv --without-pip "$WORK/python"
+  printf 'import sys; sys.path.append("%s"); import pretend_windows\n' "$(dirname "$play")" > "$(echo "$WORK"/python/lib/python3*/site-packages)/pretend.pth"
+  export POOL_PYTHON="$WORK/python/bin/python"
+fi
+
+seen=()                                  # the sandbox has an empty /tmp: a program from there needs its folder
+case "$PROGRAM" in /tmp/*/*/*) seen=(--ro-bind "$(dirname "$(dirname "$PROGRAM")")" "$(dirname "$(dirname "$PROGRAM")")") ;; esac
+
+[ $# -gt 0 ] || set -- $("$python" -B "$play" "$tool")
 for name in "$@"; do
   while [ "$(jobs -rp | wc -l)" -ge "${MAX:-10}" ]; do sleep 0.1; done
-  timeout -k 5 100 bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --ro-bind "$PWD/.." "$PWD/.." --bind "$WORK" "$WORK" \
+  timeout -k 5 100 bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp "${seen[@]}" --ro-bind "$PWD/.." "$PWD/.." --bind "$WORK" "$WORK" \
     --unshare-net --unshare-pid --die-with-parent --setenv HOME "$WORK" \
-    "$python" -B -u scenarios.py "$tool" "$name" > "$WORK/out/$name" 2>&1 || echo "  FAIL $name ended with code $?" >> "$WORK/out/$name" &
+    "$python" -B -u "$play" "$tool" "$name" > "$WORK/out/$name" 2>&1 || echo "  FAIL $name ended with code $?" >> "$WORK/out/$name" &
 done
 wait
 failed=0

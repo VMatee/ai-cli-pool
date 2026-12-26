@@ -241,13 +241,23 @@ account_free_at() {       # account -> FREE_AT = when it can be used again (empt
 }
 
 # ---------- the no-API rule ----------
+# With one of these Claude uses an API key or a cloud account, which costs money per use
+PAID="ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_PROFILE ANTHROPIC_FEDERATION_RULE_ID ANTHROPIC_IDENTITY_TOKEN
+  ANTHROPIC_IDENTITY_TOKEN_FILE CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY
+  CLAUDE_CODE_USE_ANTHROPIC_AWS CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD CLAUDE_CODE_USE_MANTLE CLAUDE_CODE_USE_GATEWAY"
+
+has_api_key() {           # has_api_key <settings.json>
+  [ -f "$1" ] && jq -e --arg paid "$PAID" '.apiKeyHelper // ((.env // {}) as $env
+    | any($paid | splits("\\s+"); ($env[.] // "" | tostring) as $value | $value != "" and $value != "0" and $value != "false"))' "$1" >/dev/null 2>&1
+}
+
 account_problem() {       # prints why an account must not be used; prints nothing if it is fine
   local dir gj s
   dir=$(account_dir "$1") || { echo "not in accounts.conf"; return 0; }
   [ -d "$dir" ] || { echo "folder missing"; return 0; }
   jq -e '.claudeAiOauth | (.refreshToken // .accessToken // "") != ""' "$dir/.credentials.json" >/dev/null 2>&1 \
     || { echo "not logged in"; return 0; }
-  if [ -f "$dir/settings.json" ] && jq -e '.apiKeyHelper // .env.ANTHROPIC_API_KEY // .env.ANTHROPIC_AUTH_TOKEN' "$dir/settings.json" >/dev/null 2>&1; then
+  if has_api_key "$dir/settings.json"; then
     echo "API key in settings.json (not allowed)"; return 0
   fi
   gj=$(global_json "$dir")

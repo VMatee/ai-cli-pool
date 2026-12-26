@@ -3,6 +3,10 @@ accounts.conf
 pool.conf
 state/
 
+# The small Python that windows/install.ps1 downloads
+windows/python/
+windows/python.new/
+
 # Credentials and account profiles - NEVER COMMIT
 .claude/
 .claude-account*/

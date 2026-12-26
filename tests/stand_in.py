@@ -69,6 +69,7 @@ def serve(handler, wrap=lambda socket: socket):
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     server.daemon_threads = True
+    server.handle_error = lambda *_: None                   # a program that was closed in the middle of something
     server.socket = wrap(server.socket)
     (FOLDER / "port").write_text(str(server.server_port))
     threading.Thread(target=stop_with_the_test, daemon=True).start()

@@ -1,0 +1,28 @@
+# claudefullpool settings. Each line is   NAME=value   (bash syntax).
+# "claudefullpool setup" copies this file to pool.conf. Change pool.conf, not pool.conf.example.
+
+# When the account has used this much of its 5-hour quota (%), your next message goes
+# to an account with more left. So the limit does not cut off the work in the middle.
+# Set to off to switch only when an account really hits its limit.
+# ("claudefullpool manual" never moves early: it asks you at the real limit.)
+SWITCH_AT=95
+
+# 1 = yolo mode: Claude has full permission and asks nothing (--dangerously-skip-permissions).
+# 0 = Claude asks before it runs commands or edits files.
+YOLO=1
+
+# Seconds shown before an automatic switch (time to press Ctrl+C and stop).
+SWITCH_COUNTDOWN=5
+
+# When every account is limited: check again every this many seconds.
+WAIT_POLL=30
+
+# Conversations live in this folder and every account shares it.
+SHARED_HOME="~/.claude"
+SHARED_DIRS="projects file-history"
+
+# Seconds added to an account's reset time before it is used again, to be safe.
+RESET_MARGIN=60
+
+# Sent to Claude on the next account after a limit cut a turn off.
+CONTINUE_PROMPT="The last turn was cut off, because the account reached a limit or was changed. It can go on now. First check where the work stands (git status, the files you were editing, anything that was running), then continue from where you stopped. If it was already finished, just say so."

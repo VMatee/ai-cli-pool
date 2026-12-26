@@ -9,25 +9,31 @@ resets and then continues by itself.
 | `claudefullpool` | Claude Code with several Claude accounts | [guide](claudefullpool/README.md) |
 | `codexfullpool` | OpenAI Codex with several ChatGPT accounts | [guide](codexfullpool/README.md) |
 
-Both work the same way and use the same words.
+Both work the same way and use the same words, on Linux and on Windows.
 
 > **Warning: both run in yolo mode.** The AI has full permission. It runs commands and changes
 > files without asking you. Use them only on a PC and in projects where that is OK.
 
 ## 1. Install
 
-In a terminal, as your normal user (without sudo):
+**Linux.** In a terminal, as your normal user (without sudo):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/VMatee/ai-cli-pool/main/install.sh | bash
+```
+
+**Windows 10 or 11.** In PowerShell, as your normal user (not as administrator):
+
+```powershell
+irm https://raw.githubusercontent.com/VMatee/ai-cli-pool/main/windows/install.ps1 | iex
 ```
 
 This installs everything that is missing, also Claude Code and Codex, turns yolo mode on and makes
 the two commands. Then open a new terminal. You can run it again at any time.
 
 - **"curl: command not found"** (new Ubuntu): run `sudo apt install curl` first.
-- **Only one of the two:** end the line with `| bash -s claude` or `| bash -s codex`.
-- **Windows:** run `wsl --install` in PowerShell, open Ubuntu, and run the line there.
+- **Only one of the two:** on Linux end the line with `| bash -s claude` or `| bash -s codex`. For Windows
+  see the [Windows guide](windows/README.md).
 - **Mac:** only `codexfullpool`, and not tested yet.
 
 ## 2. Log in
@@ -67,7 +73,7 @@ Type these after `claudefullpool` or `codexfullpool`:
 | `login 1` | log in account 1, or give it another login |
 | `status` | quota of every account |
 | `switch` | move the open conversation to another account now (`switch 2` = to account 2) |
-| `update` | get the latest version now |
+| `update` | get the latest version now, without a question |
 | `doctor` | check that everything works |
 | `log` | what happened: starts, limits, switches |
 | `uninstall` | remove the command; logins and conversations stay |
@@ -96,12 +102,23 @@ Keep the window open and the PC awake. With `1,2` it waits for account 1 or 2 an
 
 Only subscription logins are used, never an API key and never paid extra usage.
 
-## Updates are automatic
+## Updates
 
-Every start of `claudefullpool` or `codexfullpool` first gets the latest version from this
-repository. You don't have to do anything.
+Every start of `claudefullpool` or `codexfullpool` first looks for a new version in this repository.
+If there is one, it shows what is new and asks:
 
+```
+[update] A new version is available. What is new:
+  - Windows: both tools now also run there
+Do you want to update before starting? [Y/n]
+```
+
+Press Enter to update; it then starts with the new version. With `n` the installed version starts, and it
+asks again at the next start.
+
+- Where nobody can answer (in a script, or with `claudefullpool -p`), it updates without the question.
 - Windows that are open keep running. Start them again to use the new version.
+- This is about the two tools here. Claude Code updates itself. Codex stays as it is until you update it.
 - Your logins, accounts and settings are never changed by an update.
 - If GitHub can't be reached, the installed version starts and tells you so.
 - If you changed the program files yourself, the update is not installed and it tells you so.
@@ -116,10 +133,11 @@ Change things only there.
 | `claudefullpool/` | the program for Claude Code, its [guide](claudefullpool/README.md) and its quick tests |
 | `codexfullpool/` | the program for Codex and its [guide](codexfullpool/README.md) |
 | `tests/` | the tests of both with the real Claude Code and the real Codex |
-| `install.sh`, `update.sh` | the installer and the automatic update of both |
+| `install.sh`, `update.sh` | the installer and the update of both |
+| `windows/` | the same two tools for Windows, with their own programs, installer and tests: [guide](windows/README.md) |
 
 The commands on your PC run from another copy, `~/.local/share/ai-cli-pool`. Never change files there:
-it updates itself from GitHub. So a half-finished change here can't break the windows you work in.
+it is updated from GitHub. So a half-finished change here can't break the windows you work in.
 
 **How to do it**
 
@@ -133,14 +151,17 @@ it updates itself from GitHub. So a half-finished change here can't break the wi
 3. Run the tests. They use no quota and don't touch your accounts.
    - `claudefullpool/tests/run-tests.sh` (half a minute): `claudefullpool`, the updates and the installer.
    - `tests/run.sh` (about a minute): both tools with the real Claude Code and the real Codex.
-4. Commit and `git push`. Every PC gets the new version at its next start.
+   - `windows/tests/run.sh`: the same for the Windows version, on Linux. GitHub tests it on a real Windows
+     after a push to the branch `windows-test`.
+4. Commit and `git push`. Every PC is offered the new version at its next start.
 
 **Rules**
 
-- Everything pushed to `main` reaches every user at their next start and runs without asking them. Push
+- Everything pushed to `main` is offered to every user at their next start, and most will say yes. Push
   only when all tests pass, and never with `--force`.
-- Both tools have the same commands and use the same words. A new feature belongs in both.
-- Everything goes on by itself. Only `manual` asks.
+- Both tools have the same commands and use the same words. A new feature belongs in both, and in both
+  the Linux and the Windows version.
+- Everything goes on by itself. Only `manual` asks, and a start when there is a new version.
 - Only subscription logins: never an API key, never paid extra usage.
 - This repository is public. Never commit logins, `accounts.conf`, `pool.conf`, `state/` or anything private.
 - The title of a commit is shown to every user at the update, so write it for them.

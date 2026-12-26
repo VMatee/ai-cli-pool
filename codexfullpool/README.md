@@ -97,11 +97,12 @@ browser is signed in to another ChatGPT account, open the link in a private wind
 
 | File | What it is |
 |---|---|
-| `codexfullpool` | the command: gets the latest version, then starts the program |
+| `codexfullpool` | the command: looks for a new version, then starts the program |
 | `codexfullpool.py` | the program |
 | `vendor/` | the Python package `websockets`, so that nothing has to be installed |
 | `config/config.toml` | the Codex settings for a new account |
 | `install.sh` | only for PCs that have the first version |
 | [`../tests/`](../tests/run.sh) | tests with the real Codex: no network, no quota, your accounts are not touched |
 
-Needs Linux (or macOS, not tested), `git`, Python 3.9 or newer and Codex 0.179.0 or newer.
+Needs Linux (or macOS, not tested), `git`, Python 3.9 or newer and Codex 0.179.0 or newer. The Windows
+version has its own folder: see the [Windows guide](../windows/README.md).

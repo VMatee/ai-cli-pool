@@ -79,7 +79,7 @@ HELP = f"""{B}codexfullpool{N} — Codex on several ChatGPT accounts, in yolo mo
   codexfullpool switch           move the open conversation to another account now   {D}(switch 2 = to account 2){N}
 
 {B}More{N}
-  codexfullpool update           get the latest version now     {D}(also done at every start){N}
+  codexfullpool update           get the latest version now     {D}(at every start it looks for one and asks you){N}
   codexfullpool doctor           check that everything works
   codexfullpool log              what happened: starts, limits, switches
   codexfullpool uninstall        remove the command             {D}(logins and conversations stay){N}

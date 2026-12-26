@@ -150,7 +150,7 @@ main() {
     Linux) [ "$CLAUDE" = 0 ] || [ "${BASH_VERSINFO[0]}" -ge 5 ] || die "claudefullpool needs bash 5 or newer, this PC has $BASH_VERSION." ;;
     Darwin) [ "$CODEX" = 1 ] || die "claudefullpool needs Linux."
             [ "$CLAUDE" = 0 ] || { warn "claudefullpool needs Linux, so only codexfullpool is installed on this Mac."; CLAUDE=0; } ;;
-    *) die "this needs Linux. On Windows: run \"wsl --install\" in PowerShell, open Ubuntu, and run this there." ;;
+    *) die "this needs Linux. On Windows, run this in PowerShell:  irm https://raw.githubusercontent.com/VMatee/ai-cli-pool/main/windows/install.ps1 | iex" ;;
   esac
   PATH="$BIN:$PATH"
 

@@ -118,6 +118,10 @@ eq "account with an API key helper is never picked" "$(picked)" acct1
 reset_world; usage acct1 90; usage acct3 90
 jset "$A2/settings.json" '.env.ANTHROPIC_API_KEY = "sk-x"'
 eq "account with an API key in settings env is never picked" "$(picked)" acct1
+jset "$A2/settings.json" '.env = {CLAUDE_CODE_USE_ANTHROPIC_AWS: "1"}'
+eq "account with a cloud account in settings env is never picked" "$(picked)" acct1
+jset "$A2/settings.json" '.env = {CLAUDE_CODE_USE_BEDROCK: "0", ANTHROPIC_API_KEY: "", EDITOR: "vi"}'
+eq "… but it is used if that is switched off there" "$(picked)" acct2
 reset_world; usage acct1 90; usage acct3 90
 jset "$(gj_of "$A2")" '.primaryApiKey = "sk-x"'
 eq "account logged in with an API key is never picked" "$(picked)" acct1
@@ -478,7 +482,7 @@ printf 'limitnow\nquit\n' > "$FAKE_DIR/plan"
 (cd "$WORK" && timeout 60 "$POOL/claudefullpool" 1 hi) > "$T/out16" 2>&1
 has "claudefullpool 1: starts acct1 although others have more" "$(call 1)" "1|DEFAULT|"
 has "… and continues on acct1 after its limit" "$(call 2)" "2|DEFAULT||--dangerously-skip-permissions --resume sess-1 -- CONTINUE-NOW"
-reset_world; limit acct1 2; printf 'quit\n' > "$FAKE_DIR/plan"
+reset_world; limit acct1 5; printf 'quit\n' > "$FAKE_DIR/plan"
 (cd "$WORK" && timeout 60 "$POOL/claudefullpool" 1 hi) > "$T/out16" 2>&1
 has "… or stands by first when it is used up" "$(cat "$T/out16")" "acct1 is used up. Standing by until about"
 has "… and then starts" "$(call 1)" "1|DEFAULT|"
@@ -708,6 +712,65 @@ for i in 1 2 3 4; do start update > "$T/same$i" & done; wait
 eq "four windows at the same moment: all are fine" "$(cat "$T"/same? | grep -cE 'Updated to the latest|Already the latest')" 4
 hasnt "… without a warning" "$(cat "$T"/same?)" "[update] A"
 eq "… and the new version is there" "$(version)" version-8
+fi
+
+# =====================================================================
+if section "A new version: asks before starting"; then
+reset_world
+export GIT_CONFIG_GLOBAL="$T/gitconfig" GIT_CONFIG_NOSYSTEM=1
+git config --file "$T/gitconfig" user.name t; git config --file "$T/gitconfig" user.email t@example.com
+UP="$T/upstream" CL="$T/clone"
+mkdir -p "$UP/claudefullpool"
+cp -r "$POOL/../update.sh" "$POOL/../codexfullpool" "$UP/"
+cp -r "$POOL/claudefullpool" "$POOL/lib" "$POOL/hooks" "$POOL/pool.conf.example" "$UP/claudefullpool/"
+printf 'state/\naccounts.conf\npool.conf\n__pycache__/\n' > "$UP/.gitignore"
+git -C "$UP" init -q; git -C "$UP" symbolic-ref HEAD refs/heads/main
+release() { echo "$1" > "$UP/VERSION"; git -C "$UP" add -A; git -C "$UP" commit -qm "$1"; }
+version() { cat "$CL/VERSION"; }
+answer()  {               # what the user types, tool, words… — in a real terminal
+  (cd "$WORK" && printf "$1" | env -u POOL_NO_UPDATE timeout 40 script -qec "$CL/$2/$2 ${*:3}" /dev/null) 2>&1 | plain
+}
+question="Do you want to update before starting? [Y/n]"
+release version-1; git clone -q "$UP" "$CL"
+hasnt "nothing new: no question" "$(answer '' claudefullpool hello)" "$question"
+release version-2
+out=$(answer 'n\n' claudefullpool hello)
+has "a new version: asks" "$out" "$question"
+has "… and says what is new" "$out" "  - version-2"
+eq "n: the installed version stays, and Claude starts" "$(version) $(calls)" "version-1 2"
+out=$(answer 'what\ny\n' claudefullpool "'two words'")
+eq "the next start asks again, and once more after an answer it does not know" "$(grep -oF "$question" <<<"$out" | wc -l)" 2
+has "y: updates" "$out" "Updated to the latest version"
+eq "… and Claude starts once, on the new version" "$(version) $(calls)" "version-2 3"
+has "… with the words that were typed" "$(call 3)" "--dangerously-skip-permissions two words"
+for i in 3 4 5 6 7 8 9; do release "version-$i"; done
+out=$(answer '\n' claudefullpool hello)
+has "Enter means yes" "$out" "Updated to the latest version"
+eq "… of a long list only the newest five are shown" "$(grep -c '^  - version-' <<<"$out") $(grep -o 'and 2 more' <<<"$out")" "5 and 2 more"
+release version-10
+out=$(answer '' claudefullpool hello)
+eq "the end of the input counts as no" "$(version) $(calls)" "version-9 5"
+out=$(answer 'n\n' claudefullpool -p hello)
+hasnt "with -p nobody is there to answer: no question" "$out" "$question"
+eq "… and it is up to date" "$(version)" version-10
+release version-11
+hasnt "status does not ask" "$(answer '' claudefullpool status)" "$question"
+hasnt "'claudefullpool update' does not ask" "$(answer '' claudefullpool update)" "$question"
+eq "… it updates" "$(version)" version-11
+release version-12; echo "# my edit" >> "$CL/VERSION"
+out=$(answer '' claudefullpool hello)
+hasnt "a changed file is in the way: no question that leads nowhere" "$out" "$question"
+has "… it says so" "$out" "NOT installed"
+git -C "$CL" checkout -q -- .
+out=$(answer 'n\n' codexfullpool 7)
+has "codexfullpool asks too" "$out" "$question"
+eq "… n: the installed version stays" "$(version)" version-11
+has "… and it goes on" "$out" "codexfullpool"
+out=$(answer 'y\n' codexfullpool 7)
+eq "… y: updates" "$(version) $(grep -c 'Updated to the latest' <<<"$out")" "version-12 1"
+release version-13
+( answer '' claudefullpool update > /dev/null ) & answer 'y\n' claudefullpool hello > "$T/both"; wait
+eq "another window updates in the meantime: fine too" "$(version)" version-13
 fi
 
 # =====================================================================

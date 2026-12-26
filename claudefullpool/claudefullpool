@@ -60,7 +60,7 @@ ${B}While it runs${N}   ${D}— in a second terminal, or inside Claude with ! in
   claudefullpool switch           move the open conversation to another account now   ${D}(switch 2 = to account 2)${N}
 
 ${B}More${N}
-  claudefullpool update           get the latest version now     ${D}(also done at every start)${N}
+  claudefullpool update           get the latest version now     ${D}(at every start it looks for one and asks you)${N}
   claudefullpool doctor           check that everything works
   claudefullpool log              what happened: starts, limits, switches
   claudefullpool uninstall        remove the command and hooks   ${D}(logins and conversations stay)${N}
@@ -72,12 +72,14 @@ EOF
 
 # ============================== updates ==============================
 
-self_update() {           # get the latest version from GitHub, then start again on it
+self_update() {           # a new version on GitHub: ask, install it, and start again on it
+  local when=start
   if [ -n "${POOL_UPDATED:-}" ]; then unset POOL_UPDATED; return 0; fi      # just updated
   [ -z "${POOL_NO_UPDATE:-}" ] || return 0
   [ -z "${CLAUDECODE:-}" ] || return 0                                      # not from inside Claude
   if [ ! -x "$CLONE/update.sh" ]; then warn "This copy can't update itself. Install it with:  $INSTALL"; return 0; fi
-  "$CLONE/update.sh"
+  if has_flag -p "$@" || has_flag --print "$@"; then when=""; fi            # a script can't answer: update without the question
+  "$CLONE/update.sh" $when
   [ $? -eq 10 ] || return 0
   POOL_UPDATED=1 exec "$SELF" "$@"
 }
@@ -94,8 +96,7 @@ cmd_update() {
 
 clean_env() {             # subscription logins only, and no leftovers from another Claude session
   local v
-  for v in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_BASE_URL \
-           CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY; do
+  for v in $PAID CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_BASE_URL; do
     if [ -n "${!v}" ]; then warn "Ignoring $v — claudefullpool only uses the accounts' subscription logins."; unset "$v"; fi
   done
   for v in CLAUDECODE CLAUDE_PID CLAUDE_CODE_SESSION_ID CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_CHILD_NOTES_DIR \
@@ -675,7 +676,7 @@ cmd_doctor() {
   if command -v jq >/dev/null; then say "  $OK jq"; else say "  $BAD jq is missing — run install.sh again"; issues=$((issues + 1)); fi
   if [ -n "$CLAUDE_BIN" ]; then say "  $OK Claude Code $("$CLAUDE_BIN" --version 2>/dev/null | head -n1)"
   else say "  $BAD Claude Code is not installed — run install.sh again"; issues=$((issues + 1)); fi
-  for v in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_BASE_URL; do
+  for v in $PAID CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_BASE_URL; do
     [ -n "${!v}" ] && say "  $WRN $v is set in this shell — claudefullpool removes it before starting Claude"
   done
   if [ "$(readlink -f "$(command -v claudefullpool 2>/dev/null)")" = "$SELF" ]; then say "  $OK the 'claudefullpool' command"
@@ -698,7 +699,7 @@ cmd_doctor() {
     if [ "$(limited_reason "$a")" = login ] && [ -n "$(limited_until "$a")" ]; then
       say "  $BAD Claude refused this login a moment ago — run: claudefullpool login $(short "$a")"; issues=$((issues + 1))
     fi
-    if [ -f "$s" ] && jq -e '.apiKeyHelper // .env.ANTHROPIC_API_KEY // .env.ANTHROPIC_AUTH_TOKEN' "$s" >/dev/null 2>&1; then
+    if has_api_key "$s"; then
       say "  $BAD API key set in settings.json — not allowed, claudefullpool skips this account"; issues=$((issues + 1))
     elif [ -f "$gj" ] && jq -e '.primaryApiKey' "$gj" >/dev/null 2>&1; then
       say "  $BAD logged in with an API key — not allowed, claudefullpool skips this account"; issues=$((issues + 1))
@@ -1024,7 +1025,7 @@ cmd_uninstall() {
 
 main() {
   local name
-  case "${1:-}" in        # everything that starts Claude first gets the latest version
+  case "${1:-}" in        # everything that starts Claude first looks for a new version
     status|s|--status|switch|add|login|reset|log|logs|setup|doctor|uninstall|help|-h|--help) ;;
     update) cmd_update; return ;;
     *) self_update "$@" ;;

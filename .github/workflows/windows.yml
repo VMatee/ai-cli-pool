@@ -1,0 +1,50 @@
+# Tests the Windows version on real Windows: the installer in both PowerShells, then every scenario with the real programs.
+name: Windows
+on:
+  push:
+    branches: [main, windows-test]
+    paths: [windows/**, tests/**, .github/workflows/windows.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { tool: claude, shell: powershell }       # Windows PowerShell 5, which every Windows has
+          - { tool: codex, shell: pwsh }              # PowerShell 7
+    name: ${{ matrix.tool }}
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.14" }
+      - run: python -m pip install --quiet pyte zstandard
+      - name: Install as a user does it
+        run: |
+          git checkout -q -B main
+          $env:POOL_REPO = "$PWD"
+          $command = '[IO.File]::ReadAllText("$PWD\windows\install.ps1") | Invoke-Expression'
+          & ${{ matrix.shell }} -NoProfile -ExecutionPolicy Bypass -Command $command
+          Copy-Item -Recurse "$env:LOCALAPPDATA\ai-cli-pool\windows\python" windows\python
+          "$env:USERPROFILE\.local\bin", "$env:LOCALAPPDATA\Programs\OpenAI\Codex\bin" | Add-Content $env:GITHUB_PATH
+      - name: The commands work in a new window
+        run: |
+          claudefullpool doctor
+          codexfullpool doctor
+          exit 0
+      - name: No internet for the two programs, only the stand-ins on this PC
+        run: |
+          foreach ($name in "claude", "codex") {
+            foreach ($program in (Get-Command "$name.exe" -All).Source) {
+              New-NetFirewallRule -DisplayName "no internet for $program" -Direction Outbound -RemoteAddress Internet -Program $program -Action Block | Out-Null
+            }
+          }
+      - name: Quick tests
+        run: python -X utf8 windows/tests/quick.py
+      - name: Scenarios
+        run: python -X utf8 windows/tests/run.py ${{ matrix.tool }}

@@ -127,7 +127,7 @@ class OpenAI(StandIn):
                 "resets_at": reset, "resets_in_seconds": max(0, reset - int(time.time()))}}, headers)
 
         last = max((k for k, item in enumerate(items) if item.get("role") == "user"), default=len(items))
-        typed = json.dumps(items[last:last + 1])
+        typed = json.dumps(items[last:last + 1], ensure_ascii=False)
         results = sum("call_output" in str(item.get("type")) for item in items[last:])
         command = re.search(r"RUNSHELL:([^\"\\]+)", typed)
         time.sleep(quota.get("delay", 0))

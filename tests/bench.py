@@ -1,8 +1,6 @@
 """The bench for scenarios.py: a terminal to type in, and a throwaway PC with one of the two tools. Started by run.sh."""
-import fcntl
 import json
 import os
-import pty
 import re
 import select
 import shutil
@@ -11,7 +9,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import termios
 import time
 from pathlib import Path
 
@@ -19,14 +16,22 @@ import pyte
 
 from stand_in_openai import login_token
 
+try:
+    import fcntl
+    import pty
+    import termios
+except ImportError:
+    pass                                        # on Windows; ../windows/tests/conpty.py is the terminal there
+
 TESTS = Path(__file__).resolve().parent
 REPO = TESTS.parent
+SLOW = 1                                        # how much more time everything gets; the machines of GitHub need it
 KEYS = {"enter": b"\r", "down": b"\x1b[B", "esc": b"\x1b", "shift+tab": b"\x1b[Z"}
 
 
 def soon(condition, seconds=30, *terminals):
     """Wait until the condition is true; the terminals go on in the meantime."""
-    end = time.time() + seconds
+    end = time.time() + seconds * SLOW
     while time.time() < end:
         if condition():
             return True
@@ -63,13 +68,16 @@ class Terminal:
                 break
             self.raw += data
             self.stream.feed(data)
-            # questions of the program to the terminal: cursor position, type, colours
-            for question, answer in ((b"\x1b[6n", b"\x1b[1;1R"), (b"\x1b[c", b"\x1b[?62c"),
-                                     (b"\x1b]10;?", b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\"),
-                                     (b"\x1b]11;?", b"\x1b]11;rgb:0000/0000/0000\x1b\\")):
-                if question in data:
-                    os.write(self.fd, answer)
+            self.answer(data)
         return self.code is None
+
+    def answer(self, data):
+        """Questions of the program to the terminal: cursor position, type, colours"""
+        for question, answer in ((b"\x1b[6n", b"\x1b[1;1R"), (b"\x1b[c", b"\x1b[?62c"),
+                                 (b"\x1b]10;?", b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\"),
+                                 (b"\x1b]11;?", b"\x1b]11;rgb:0000/0000/0000\x1b\\")):
+            if question in data:
+                self.send(answer)
 
     def shown(self):
         """what is on the screen now"""
@@ -86,7 +94,7 @@ class Terminal:
 
     def see(self, *texts, seconds=30):
         """Wait until one of the texts is there."""
-        end = time.time() + seconds
+        end = time.time() + seconds * SLOW
         while time.time() < end:
             alive, text = self.wait(0.2), self.text()
             if any(wanted in text for wanted in texts):
@@ -95,12 +103,15 @@ class Terminal:
                 return False
         return False
 
+    def send(self, data):
+        os.write(self.fd, data)
+
     def key(self, name):
-        os.write(self.fd, KEYS[name])
+        self.send(KEYS[name])
         self.wait(0.4)
 
     def type(self, text, enter=True):
-        os.write(self.fd, text.encode())
+        self.send(text.encode())
         end = time.time() + 6                   # Enter too early would count as part of a paste
         while time.time() < end and text[-12:] not in self.text().replace("\n  ", "").replace("\n", ""):
             self.wait(0.1)
@@ -123,6 +134,7 @@ class PC:
 
     tool = program = stand_in = exit = small_model = ""
     ready = ()                                  # texts that are there when the chat is open
+    Terminal = Terminal
 
     def __init__(self, accounts=2):
         self.root = Path(tempfile.mkdtemp(dir=os.environ["WORK"]))
@@ -130,11 +142,9 @@ class PC:
         self.project, self.bin = self.home / "project", self.home / ".local/bin"
         for folder in (self.project, self.bin, self.server):
             folder.mkdir(parents=True)
-        self.command = self.home / f".local/share/ai-cli-pool/{self.tool}/{self.tool}"
-        shutil.copytree(REPO / self.tool, self.command.parent,
-                        ignore=shutil.ignore_patterns("state", "accounts.conf", "pool.conf", "tests"))
-        (self.bin / self.program).symlink_to(os.environ["PROGRAM"])
-        (self.bin / self.tool).symlink_to(self.command)
+        if not os.access(os.environ["PROGRAM"], os.X_OK):     # else another version, from the PATH, would be tested
+            sys.exit(f"{os.environ['PROGRAM']} can't be seen in the sandbox")
+        self.install()
         self.windows, self.state, self.env = [], {}, {}
         for n in range(1, max(accounts, 2) + 1):    # acct1 has the most quota left, if a scenario says nothing else
             self.quota(n, used=10 if n == 1 else 50)
@@ -144,6 +154,14 @@ class PC:
         self.connect(port.read_text())
         for n in range(1, accounts + 1):
             self.login(n)
+
+    def install(self):
+        """Put the tool and the program on this PC."""
+        command = self.home / f".local/share/ai-cli-pool/{self.tool}/{self.tool}"
+        self.start, self.files, self.program_file = [str(command)], command.parent, self.bin / self.program
+        shutil.copytree(REPO / self.tool, self.files, ignore=shutil.ignore_patterns("state", "accounts.conf", "pool.conf", "tests"))
+        self.program_file.symlink_to(os.environ["PROGRAM"])
+        (self.bin / self.tool).symlink_to(command)
 
     def connect(self, port):
         self.port = port
@@ -161,11 +179,15 @@ class PC:
                 new[name] = value
         for name, value in (("reset5", reset), ("reset7", week_reset)):
             if value is not None:
-                new[name] = now + value
+                new[name] = now + int(value * SLOW if value < 100 else value)
         self.state.setdefault(f"acct-{n}", {}).update(new)
         temp = self.server / "state.new"
         temp.write_text(json.dumps(self.state))
-        temp.replace(self.server / "state.json")
+        for _ in range(100):                    # Windows refuses while the server reads the old one
+            try:
+                return temp.replace(self.server / "state.json")
+            except PermissionError:
+                time.sleep(0.02)
 
     def used_up(self, n, reset):
         """Account n is used up, and the tool knows it already."""
@@ -180,7 +202,10 @@ class PC:
         return (self.server / "last-request.json").read_text()
 
     def window(self, *args, folder=None):
-        terminal = Terminal([str(self.command), *args], self.env, str(folder or self.project))
+        return self.terminal([*self.start, *args], self.env, folder)
+
+    def terminal(self, command, env, folder=None):
+        terminal = self.Terminal([str(word) for word in command], env, str(folder or self.project))
         self.windows.append(terminal)
         return terminal
 
@@ -188,6 +213,10 @@ class PC:
         terminal = self.window(*args, folder=folder)
         self.check(f"opens: {' '.join([self.tool, *args])}", terminal.see(*self.ready))
         return terminal
+
+    def starts_on(self, n, terminal):
+        """Does it say so?"""
+        return re.search(rf"Starting \w+ on acct{n}", terminal.printed())
 
     def leave(self, terminal):
         """Close the program as a user does; gives the command to open the conversation again."""
@@ -197,8 +226,8 @@ class PC:
         return again[1].split() if again else []
 
     def run(self, *args, folder=None):
-        done = subprocess.run([str(self.command), *args], env=self.env, cwd=folder or self.project, capture_output=True,
-                              text=True, timeout=40, stdin=subprocess.DEVNULL)
+        done = subprocess.run([*self.start, *args], env=self.env, cwd=folder or self.project, capture_output=True,
+                              encoding="utf-8", timeout=40, stdin=subprocess.DEVNULL)
         return done.stdout + done.stderr
 
     def check(self, what, good, more=""):
@@ -208,9 +237,8 @@ class PC:
 
     def pretend_browser(self):
         """From now on a login is done at once, by account $FAKE_LOGIN ("cancel" = the user closes the page)."""
-        program = self.bin / self.program
-        program.unlink()
-        program.write_text(f"""#!/usr/bin/env bash
+        self.program_file.unlink()
+        self.program_file.write_text(f"""#!/usr/bin/env bash
 case " $* " in
   *" login "*) echo "$*" >> "$HOME/login.log"
                [ "$FAKE_LOGIN" != cancel ] || exit 1
@@ -219,7 +247,7 @@ case " $* " in
 esac
 exec "{os.environ['PROGRAM']}" "$@"
 """)
-        program.chmod(0o755)
+        self.program_file.chmod(0o755)
         self.env["WORK"], self.env["TLS"] = os.environ["WORK"], os.environ["TLS"]
 
     def close(self):
@@ -239,7 +267,7 @@ class Claude(PC):
 
     def setup(self):
         text = self.run("setup")
-        settings = self.command.parent / "pool.conf"
+        settings = self.files / "pool.conf"
         quick = settings.read_text()
         for name, value in (("SWITCH_COUNTDOWN", 1), ("WAIT_POLL", 3), ("RESET_MARGIN", 1)):
             quick = re.sub(rf"(?m)^{name}=.*$", f"{name}={value}", quick)
@@ -268,16 +296,20 @@ class Claude(PC):
         config["cachedFeatureFlags"] = config["cachedGrowthBookFeatures"] = {"tengu_serene_hammock": True}
         if not new_pc:
             config["hasCompletedOnboarding"] = True
-            config.setdefault("projects", {})[str(self.project)] = {"hasTrustDialogAccepted": True}
+            config.setdefault("projects", {})[self.key(self.project)] = {"hasTrustDialogAccepted": True}
         self.config(n).write_text(json.dumps(config))
         settings = folder / "settings.json"
         content = json.loads(settings.read_text()) if settings.exists() else {}
         content.setdefault("env", {})["ANTHROPIC_BASE_URL"] = f"http://127.0.0.1:{self.port}"
         settings.write_text(json.dumps(content))
 
+    def key(self, folder):
+        """how Claude writes a folder in its config file"""
+        return str(folder)
+
     def used_up(self, n, reset):
         super().used_up(n, reset)
-        limited = self.command.parent / "state/limited"
+        limited = self.files / "state/limited"
         limited.mkdir(parents=True, exist_ok=True)
         (limited / f"acct{n}").write_text(f"{int(time.time()) + reset} limit\n")
 
@@ -302,7 +334,7 @@ class Claude(PC):
         terminal.type(str(number)) if number > 1 else terminal.key("enter")
 
     def log(self):
-        log = self.command.parent / "state/pool.log"
+        log = self.files / "state/pool.log"
         return log.read_text() if log.exists() else ""
 
 
@@ -312,7 +344,7 @@ class Codex(PC):
 
     def __init__(self, accounts=2):
         super().__init__(accounts)
-        program = self.command.with_suffix(".py")
+        program = self.files / "codexfullpool.py"
         program.write_text(program.read_text().replace("RETRY = 60 ", "RETRY = 4 "))
 
     def connect(self, port):

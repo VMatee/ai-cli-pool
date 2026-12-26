@@ -1,0 +1,2 @@
+# Codex settings for a new account. Codex picks its newest model by itself.
+model_reasoning_effort = "xhigh"
