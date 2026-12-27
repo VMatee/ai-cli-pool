@@ -14,6 +14,10 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import NamedTuple
 
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pool_security
+
 
 def number(name):
     match = re.fullmatch(r"acct([1-9][0-9]*)", name)
@@ -237,6 +241,7 @@ def choose(tool, rows, logout_only):
 
 def manage(tool, args, order, accounts, busy, logout):
     """Only the provider's own logout command signs an account out."""
+    generation = pool_security.guard([])
     command, *words = args
     rows = sorted(accounts, key=lambda row: sort_key(row.name))
     tty = sys.stdin.isatty() and sys.stdout.isatty()
@@ -301,6 +306,7 @@ def manage(tool, args, order, accounts, busy, logout):
         rows = action
     names = [row.name for row in rows if number(row.name)]
     with order.in_use(tool, exclusive=True), order.change(names, leaving):
+        pool_security.check(generation)
         if leaving:
             if not logout(leaving):
                 raise SystemExit(f"Logout did not finish for {leaving}. Account numbers are unchanged.")

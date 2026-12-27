@@ -90,7 +90,7 @@ def wanted():
             return False
 
 
-def install(ask=False):
+def install(ask=False, automatic=False):
     """ "updated", "same" (it is the latest already, or the answer was no) or "failed" (it says why) """
     if not win.find_program("git"):
         note("git is not installed, so this copy can't update itself.")
@@ -99,6 +99,11 @@ def install(ask=False):
         note(f"{ROOT} is not a git clone, so it can't update itself. See the README to install it.")
         return "failed"
     branch = text("symbolic-ref", "--quiet", "--short", "HEAD")
+    if branch == "develop":
+        if automatic:
+            return "same"
+        note("Development builds are manual. Run the development installer again with -Develop.")
+        return "failed"
     if branch != "main":
         note(f"Not on the main branch ({branch or 'no branch'}), so not updating.")
         return "failed"
@@ -131,7 +136,7 @@ def at_start(script, words, ask=True):
     """Both tools call this before they start. A new version is started instead of this one."""
     if os.environ.pop("POOL_UPDATED", None) or os.environ.get("POOL_NO_UPDATE"):
         return
-    if install(ask and win.can_ask()) == "updated":
+    if install(ask and win.can_ask(), automatic=True) == "updated":
         win.leave_ctrl_c_to_the_program()
         sys.exit(subprocess.call([sys.executable, "-X", "utf8", "-I", script, *words], env={**os.environ, "POOL_UPDATED": "1"}))
 

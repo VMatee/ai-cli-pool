@@ -39,7 +39,9 @@ def command_help(pc):
               "1,4 startwith 4 resume", "1,4 resume startwith 4", "1,4 startwith 4 continue",
               "login", "login 1", "accounts", "accounts list", "move 3 up", "move 3 down", "move 3 1",
               "logout", "logout 2", "logout 2 --yes", "status", "switch", "switch 2", "switch SESSION",
-              "switch 2 SESSION", "log", "log 50", "update", "doctor", "uninstall", "help")
+              "switch 2 SESSION", "log", "log 50", "update", "doctor", "uninstall", "help", "version",
+              "lock", "lock status", "unlock", "unlock --recover", "unlock --owner", "passwd",
+              "recovery regenerate", "resetfactory")
     claude = ("add work [FOLDER]", "reset 1", "reset all", "setup", "login 1 --email EMAIL")
     codex = ("resume --last", "resume --all", "login --device-auth", "login 1 --device-auth", "login 1 status")
     commands = {line.strip().split("  ", 1)[0] for line in text.splitlines()}
@@ -49,6 +51,40 @@ def command_help(pc):
     other = codex if pc.program == "claude" else ("reset all", "add work [FOLDER]")
     pc.check("only shows options for this tool", not any(f"{pc.tool} {args}" in commands for args in other))
     pc.check("explains waiting and native options", "first reset" in text and f"{pc.program} --help" in text)
+
+
+def prepared_lock(pc):
+    folder = pc.home / ".ai-cli-pool"
+    folder.mkdir()
+    state = dict(version=1, owner="tester", owner_recovery=False, locked=False, failures=0, until=0,
+                 salt="1" * 32, password="2" * 64, recovery="3" * 64, generation="4" * 32)
+    (folder / "security.json").write_text(json.dumps(state))
+
+
+@scenario()
+def manual_lock(pc):
+    """Use a prepared lock in a throwaway home. Never ask for a real OS password."""
+    prepared_lock(pc)
+    window = pc.open()
+    window.type("first")
+    pc.check("chat is usable before first lock", window.see("ANSWER-FROM-acct-1"))
+    pc.check("manual lock succeeds", "pools locked" in pc.run("lock"))
+    pc.check("active pool session closes", soon(lambda: not window.wait(0.2), 20, window))
+    pc.check("next start and account details are blocked", all("is locked" in pc.run(*args)
+             for args in [(), ("1,2", "resume", "startwith", "2"), ("accounts", "list"), ("status",), ("switch",)]))
+    pc.check("help works while locked", "unlock --recover" in pc.run("help"))
+
+
+@scenario()
+def lock_during_standby(pc):
+    prepared_lock(pc)
+    for n in (1, 2):
+        pc.used_up(n, reset=1200)
+    window = pc.window()
+    pc.check("waiting for quota", window.see("Standing by until"))
+    pc.check("manual lock succeeds", "pools locked" in pc.run("lock"))
+    pc.check("standby stops on lock", soon(lambda: not window.wait(0.2), 20, window))
+    pc.check("no chat started", "START " not in pc.log())
 
 
 @scenario()

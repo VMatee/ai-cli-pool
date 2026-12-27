@@ -1,0 +1,34 @@
+name: Publish tagged versions
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+', 'v[0-9]+.[0-9]+.[0-9]+-dev.[0-9]+']
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Publish stable releases from main and previews from develop
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          version=$(cat common/VERSION)
+          [[ "$tag" == "v$version" || "$tag" == "v$version"-dev.* ]]
+          if [[ "$tag" == *-dev.* ]]; then
+            git merge-base --is-ancestor HEAD origin/develop
+            # The first stable tag predates this workflow. Publish its existing annotation once.
+            if ! gh release view v1.0.0 >/dev/null 2>&1; then
+              git merge-base --is-ancestor v1.0.0 origin/main
+              gh release create v1.0.0 --verify-tag --title '1.0.0 (stable)' --notes-from-tag
+            fi
+            gh release create "$tag" --verify-tag --prerelease --latest=false --title "$version (develop)" --notes-from-tag
+          else
+            git merge-base --is-ancestor HEAD origin/main
+            gh release create "$tag" --verify-tag --title "$version (stable)" --notes-from-tag
+          fi

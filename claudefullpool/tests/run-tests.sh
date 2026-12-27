@@ -861,7 +861,7 @@ UP="$T/upstream"; mkdir "$UP"; git -C "$UP" init -q; git -C "$UP" symbolic-ref H
 (cd "$POOL/.." && cp -r common codexfullpool update.sh install.sh .gitignore "$UP/" && mkdir "$UP/claudefullpool" \
   && cp -r claudefullpool/claudefullpool claudefullpool/lib claudefullpool/hooks claudefullpool/pool.conf.example "$UP/claudefullpool/")
 git -C "$UP" add -A; git -C "$UP" commit -qm one
-piped() { env SHELL=/bin/bash POOL_REPO="$UP" PATH="$T/bin:/usr/bin:/bin" bash -s "$@" < "$POOL/../install.sh" 2>&1; }     # as "curl … | bash" does it
+piped() { env SHELL=/bin/bash POOL_REPO="$UP" PATH="$T/bin:/usr/bin:/bin" bash -s -- "$@" < "$POOL/../install.sh" 2>&1; }     # as "curl … | bash" does it
 dir="$HOME/.local/share/ai-cli-pool"
 out=$(piped); rc=$?
 eq "installs" "$rc" 0
@@ -886,6 +886,22 @@ mv "$dir" "$T/my-clone"; ln -sfn "$T/my-clone/codexfullpool/codexfullpool" "$HOM
 has "a clone in another place is used where it is" "$(piped)" "the tools are in $T/my-clone"
 check "… and not cloned again" test ! -e "$dir"
 has "started from a clone: uses that clone" "$(cd / && env PATH="$T/bin:/usr/bin:/bin" "$T/my-clone/install.sh" claude 2>&1)" "the tools are in $T/my-clone"
+git -C "$UP" switch -qc develop
+echo "2.3.4" > "$UP/common/VERSION"
+git -C "$UP" add common/VERSION; git -C "$UP" commit -qm preview
+out=$(piped); rc=$?
+eq "install uses stable even when the remote default changes" "$rc $(git -C "$T/my-clone" branch --show-current)" "0 main"
+out=$(piped --develop); rc=$?
+eq "manual development install" "$rc $(git -C "$T/my-clone" branch --show-current)" "0 develop"
+has "version reports develop" "$("$HOME/.local/bin/codexfullpool" version)" "2.3.4 (develop)"
+echo "2.3.5" > "$UP/common/VERSION"; git -C "$UP" commit -qam preview2
+eq "development build skips automatic updates" "$("$T/my-clone/update.sh" start 2>&1) $(cat "$T/my-clone/common/VERSION")" " 2.3.4"
+has "update explains manual installs" "$("$HOME/.local/bin/claudefullpool" update 2>&1)" "--develop"
+out=$(piped --develop); rc=$?
+eq "manual reinstall updates development" "$rc $(cat "$T/my-clone/common/VERSION")" "0 2.3.5"
+out=$(piped --stable); rc=$?
+eq "back to stable" "$rc $(git -C "$T/my-clone" branch --show-current)" "0 main"
+git -C "$UP" switch -q main
 eq "a download that breaks off does nothing" "$(head -c -20 "$POOL/../install.sh" | env PATH="$T/bin:/usr/bin:/bin" bash 2>/dev/null | wc -c)" 0
 out=$(piped both); rc=$?
 eq "an unknown option is refused" "$rc" 1

@@ -8,6 +8,9 @@
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 CLAUDEFULLPOOL_HOME=$(dirname "$SELF")      # never from the environment: another copy may have started this shell
 export CLAUDEFULLPOOL_HOME
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  . "$CLAUDEFULLPOOL_HOME/../common/guard.sh" || exit 1
+fi
 # shellcheck source=lib/common.sh
 . "$CLAUDEFULLPOOL_HOME/lib/common.sh"
 
@@ -50,7 +53,7 @@ self_update() {           # a new version on GitHub: ask, install it, and start 
   [ -z "${POOL_NO_UPDATE:-}" ] || return 0
   [ -z "${CLAUDECODE:-}" ] || return 0                                      # not from inside Claude
   if [ ! -x "$CLONE/update.sh" ]; then warn "This copy can't update itself. Install it with:  $INSTALL"; return 0; fi
-  if has_flag -p "$@" || has_flag --print "$@"; then when=""; fi            # a script can't answer: update without the question
+  if has_flag -p "$@" || has_flag --print "$@"; then when=script; fi            # a script can't answer: update without the question
   "$CLONE/update.sh" $when
   [ $? -eq 10 ] || return 0
   POOL_UPDATED=1 exec "$SELF" "$@"
@@ -182,8 +185,15 @@ with_pick_lock() {        # run a command while holding the pick lock (two termi
 
 pick_and_claim() { pick_account "$1"; [ -z "$PICK" ] || claim_account "$PICK"; }
 
+check_pool_lock() {
+  [ "${POOL_GENERATION:--}" = - ] && [ ! -e "$HOME/.ai-cli-pool/security.json" ] && return 0
+  jq -e --arg id "$POOL_GENERATION" '.locked == false and .generation == $id' \
+    "$HOME/.ai-cli-pool/security.json" >/dev/null 2>&1 || die "AI CLI Pool locked. Use unlock, then resume."
+}
+
 run_claude() {            # account args...
   local acct=$1 dir rc f
+  local -a launch=(python3 -I "$CLONE/common/claude_exec.py" "$POOL_GENERATION" "$CLAUDE_BIN")
   shift
   dir=$(account_dir "$acct")
   read_usage "$acct"
@@ -192,9 +202,9 @@ run_claude() {            # account args...
   seed_trust "$acct" "$PWD"
   trap ':' INT                                # Ctrl+C belongs to Claude while it runs
   if is_default_dir "$dir"; then
-    env -u CLAUDE_CONFIG_DIR CLAUDEFULLPOOL_ACCOUNT="$acct" "$CLAUDE_BIN" "$@"
+    env -u CLAUDE_CONFIG_DIR CLAUDEFULLPOOL_ACCOUNT="$acct" "${launch[@]}" "$@"
   else
-    CLAUDE_CONFIG_DIR="$dir" CLAUDEFULLPOOL_ACCOUNT="$acct" "$CLAUDE_BIN" "$@"
+    CLAUDE_CONFIG_DIR="$dir" CLAUDEFULLPOOL_ACCOUNT="$acct" "${launch[@]}" "$@"
   fi
   rc=$?
   trap - INT
@@ -239,6 +249,7 @@ countdown() {             # seconds conversation -> fails if the user pressed Ct
   while [ "$s" -gt 0 ] && [ "$STOPPED" = 0 ]; do
     printf '\r Starting in %ss — press Ctrl+C to stop here. ' "$s"
     sleep 1
+    check_pool_lock
     s=$((s - 1))
   done
   trap - INT
@@ -292,6 +303,7 @@ stand_by() {              # [account] [conversation] — wait until an account (
     while [ "$STOPPED" = 0 ] && [ ! -f "$hf" ] && [ "$waited" -lt "$WAIT_POLL" ] && [ "$EPOCHSECONDS" -lt "${PICK_WAIT_UNTIL:-9999999999}" ]; do
       if [ -t 1 ] && [ -n "$PICK_WAIT_UNTIL" ]; then printf '\r  standing by… %s to go   ' "$(fmt_dur $((PICK_WAIT_UNTIL - EPOCHSECONDS)))"; fi
       sleep 1
+      check_pool_lock
       waited=$((waited + 1))
     done
     if [ -f "$hf" ]; then                     # "claudefullpool switch" while standing by
@@ -450,6 +462,7 @@ cmd_run() {               # claude-args...
   fi
 
   while :; do
+    check_pool_lock
     # 1) choose the account
     if [ -n "$to" ]; then
       acct=$to; to=""
@@ -487,6 +500,7 @@ cmd_run() {               # claude-args...
     run_claude "$acct" "${args[@]}" 7>&-
     rc=$?
 
+    check_pool_lock
     # 4) a hook asked to move the conversation? then loop, otherwise we are done
     hf="$STATE_DIR/handoff/$CLAUDEFULLPOOL_RUN_ID.json"
     if [ ! -f "$hf" ]; then

@@ -96,8 +96,27 @@ def help_text(tool, *, color=False, windows=False, settings=None):
     native = "claude" if claude else "codex"
     lines.append(f"  See {native} --help for other options passed through to {program}.")
 
+    section("Manual lock — shared by both pools on this computer account")
+    command("lock", "Lock both pools and stop sessions.")
+    command("lock status", "Check whether the pools are locked.")
+    command("unlock", "Unlock both with your pool password.")
+    command("unlock --recover", "Use your saved key and replace it.")
+    command("unlock --owner", "Use computer recovery if enabled.")
+    command("passwd", "Change the pool password.")
+    command("recovery regenerate", "Replace a lost recovery key.")
+    command("resetfactory", "Reset pool settings after verification.")
+    lines.extend((
+        "  First lock verifies your computer account and saves a recovery file",
+        "  on your Desktop. Move ai-cli-pool_recovery_key.txt to private storage.",
+        "  Ten failed attempts require a 30-second wait. There is no automatic lock.",
+        "  Unlock, then use resume to reopen a stopped conversation.",
+        "  resetfactory keeps logins, conversations and the lock. It requires",
+        "  both passwords and confirmation. Native CLI programs are separate.",
+    ))
+
     section("Maintenance")
-    command("update", "Install the latest pool version now.")
+    command("version", "Show the pool version and channel.")
+    command("update", "Update stable. Reinstall develop manually.")
     command("doctor", "Check the installation and accounts.")
     if claude:
         command("reset 1", "Clear cached quota for account 1.")

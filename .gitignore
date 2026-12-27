@@ -23,3 +23,9 @@ auth.json
 __pycache__/
 *.bak*
 .DS_Store
+
+# Local tooling
+.serena/
+# Pool security and exported recovery keys
+.ai-cli-pool/
+ai-cli-pool_recovery_key*.txt

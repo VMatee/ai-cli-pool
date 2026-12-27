@@ -29,6 +29,9 @@ from typing import NamedTuple, Optional
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "common"))
+import pool_security  # noqa: E402
+if __name__ == "__main__":
+    GENERATION = pool_security.guard(sys.argv[1:])
 import accounts  # noqa: E402
 sys.path.insert(0, str(HERE / "vendor" / "websockets-15.0.1-py3-none-any.whl"))
 from websockets.asyncio.client import unix_connect  # noqa: E402
@@ -1013,6 +1016,7 @@ async def start(options, action, args):
     version = codex_version()
     if older(version, TESTED_CODEX[0]):
         info(f"{YEL}Codex {version} is older than codexfullpool was tested with. If something fails, run: codex update{N}")
+    pool_security.check(GENERATION)
     n, quota = await account_to_start(allowed, options)
     mode = "manual" if options.manual else "fixed" if options.fixed else "auto"
     words = mode + (" · " + "+".join(map(acct, options.only)) if options.only else "")
@@ -1345,7 +1349,7 @@ def main(args):
         else:
             action = "id"
     with ORDER.in_use("codexfullpool"):
-        return asyncio.run(start(options, action, rest))
+        return asyncio.run(pool_security.supervised(GENERATION, start(options, action, rest)))
 
 
 if __name__ == "__main__":

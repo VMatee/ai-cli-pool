@@ -16,6 +16,10 @@ import time
 from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "common"))
+import pool_security  # noqa: E402
+if __name__ == "__main__":
+    GENERATION = pool_security.guard(sys.argv[1:], windows=True)
 import pool  # noqa: E402
 import accounts  # noqa: E402
 import update  # noqa: E402
@@ -221,6 +225,9 @@ def run_claude(account, words):
                 break
             except subprocess.TimeoutExpired:
                 pass
+            if not closed and pool_security.stopped(GENERATION):
+                win.stop_tree(process.pid)
+                closed = True
             if close_at is None and os.path.exists(handoff):
                 close_at = time.time() + (read_json(handoff).get("delay") or 0)
             if close_at is not None and not closed and time.time() >= close_at:
@@ -275,6 +282,7 @@ def countdown(session):
     with win.Wait() as wait:
         for left in range(pool.number(pool.SWITCH_COUNTDOWN, 5), 0, -1):
             print(f"\r Starting in {left}s — press Ctrl+C to stop here. ", end="", file=sys.stderr, flush=True)
+            pool_security.check(GENERATION)
             if not wait(1):
                 tell()
                 stopped(session)
@@ -336,6 +344,7 @@ def stand_by(only, session, leaving):
             while not os.path.exists(handoff) and time.time() < min(look_again, until or look_again):
                 if COLOR and until:
                     print(f"\r  standing by… {span(until - time.time())} to go   ", end="", file=sys.stderr, flush=True)
+                pool_security.check(GENERATION)
                 if not wait(1):
                     clear_line()
                     win.remove(state("runs", f"{pool.RUN}.json"))
@@ -450,6 +459,7 @@ def play(words, script):
     handoff = state("handoff", f"{pool.RUN}.json")
     to, session, exclude, message, account, mode = Chosen.start_account, "", "", "", "", ""
     while True:
+        pool_security.check(GENERATION)
         # 1) choose the account
         if to:
             account, to = to, ""
@@ -475,7 +485,9 @@ def play(words, script):
             options.insert(0, "--dangerously-skip-permissions")
 
         # 3) run Claude
+        pool_security.check(GENERATION)
         code, last = run_claude(account, options)
+        pool_security.check(GENERATION)
 
         # 4) did a hook, or "claudefullpool switch", ask to move the conversation? Then once more, otherwise this is the end
         move = read_json(handoff)

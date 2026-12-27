@@ -2,6 +2,7 @@
 # codexfullpool: looks for a new version on GitHub, then runs codexfullpool.py. "codexfullpool help" shows the commands.
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 DIR=$(dirname "$SELF")
+. "$DIR/../common/guard.sh" || exit 1
 
 case "${1:-}" in
   login|logout|accounts|move|status|s|--status|switch|doctor|log|uninstall|help|-h|--help) ;;      # these don't start Codex
@@ -17,5 +18,4 @@ case "${1:-}" in
 esac
 unset POOL_UPDATED
 
-command -v python3 >/dev/null || { echo "codexfullpool needs Python 3.9 or newer: sudo apt install python3" >&2; exit 1; }
 exec python3 -I "$DIR/codexfullpool.py" "$@"

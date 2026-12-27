@@ -4,6 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/VMatee/ai-cli-pool/main/install.sh | bash
 #   curl -fsSL https://raw.githubusercontent.com/VMatee/ai-cli-pool/main/install.sh | bash -s claude     (only claudefullpool)
 #   curl -fsSL https://raw.githubusercontent.com/VMatee/ai-cli-pool/main/install.sh | bash -s codex      (only codexfullpool)
+#   curl -fsSL https://raw.githubusercontent.com/VMatee/ai-cli-pool/develop/install.sh | bash -s -- --develop
 #
 # It installs what is missing (git, jq, …, Claude Code, Codex), gets the tools from GitHub and makes the two commands.
 
@@ -111,13 +112,33 @@ find_clone() {            # where the tools are: this clone, the one that is ins
 }
 
 get_tools() {
-  if [ -e "$ROOT/.git" ]; then "$ROOT/update.sh" || true                     # it says itself what is wrong
+  local branch
+  if [ -e "$ROOT/.git" ]; then
+    branch=$(git -C "$ROOT" symbolic-ref --quiet --short HEAD)
+    if [ "$branch" = main ] && [ "$CHANNEL" = main ]; then
+      "$ROOT/update.sh" || true  # The existing stable installation still works offline.
+    else
+      case "$branch" in main|develop) ;; *) die "leaving your ${branch:-detached} checkout unchanged." ;; esac
+      [ "$EXPLICIT" = 1 ] || die "development copy found. Choose --stable or --develop explicitly."
+      [ -z "$(git -C "$ROOT" status --porcelain --untracked-files=no)" ] || die "save your changes in $ROOT first."
+      if [ -e "$HOME/.ai-cli-pool/security.json" ] && [ -f "$ROOT/common/pool_security.py" ]; then
+        python3 -I "$ROOT/common/pool_security.py" >/dev/null || die "unlock the pool before changing versions."
+      fi
+      quietly git -C "$ROOT" fetch --quiet origin "refs/heads/$CHANNEL:refs/remotes/origin/$CHANNEL" || die "could not fetch $CHANNEL."
+      if git -C "$ROOT" show-ref --verify --quiet "refs/heads/$CHANNEL"; then
+        git -C "$ROOT" merge-base --is-ancestor "$CHANNEL" "origin/$CHANNEL" || die "$CHANNEL has local commits. Nothing changed."
+        quietly git -C "$ROOT" checkout --no-overwrite-ignore "$CHANNEL" || die "cannot check out $CHANNEL."
+      else
+        quietly git -C "$ROOT" checkout --no-overwrite-ignore --track -b "$CHANNEL" "origin/$CHANNEL" || die "cannot create $CHANNEL."
+      fi
+      quietly git -C "$ROOT" merge --ff-only "origin/$CHANNEL" || die "cannot fast-forward $CHANNEL."
+    fi
   elif [ -e "$ROOT" ]; then die "$ROOT exists already, but is not a clone of $REPO. Move it away, then run this again."
   else
     mkdir -p "$(dirname "$ROOT")"
-    quietly git clone "$REPO" "$ROOT" || die "$REPO could not be downloaded (see above)."
+    quietly git clone --branch "$CHANNEL" "$REPO" "$ROOT" || die "$REPO could not be downloaded (see above)."
   fi
-  ok "the tools are in $ROOT ${D}($(git -C "$ROOT" log -1 --format='version %h, %cs'))${N}"
+  ok "the tools are in $ROOT ${D}($CHANNEL, $(git -C "$ROOT" log -1 --format='version %h, %cs'))${N}"
 }
 
 add_to_path() {           # new terminals must find ~/.local/bin
@@ -137,7 +158,13 @@ main() {
   set -u
   unset ${!CLAUDEFULLPOOL_*} ${!CODEXFULLPOOL_*}      # when this is run inside a tool that is installed already
   local ROOT BIN="$HOME/.local/bin" OLD_PATH=$PATH SCRIPT=$1 CLAUDE=1 CODEX=1 NEW_TERMINAL=0 tools=() new=() no_yolo=() t n report
+  local CHANNEL=main EXPLICIT=0
   shift
+  case "${1:-}" in
+    --develop) CHANNEL=develop; EXPLICIT=1; shift ;;
+    --stable) EXPLICIT=1; shift ;;
+  esac
+  [ "$#" -le 1 ] || die "usage: install.sh [--stable|--develop] [claude|codex]"
   case "${1:-}" in
     "") ;;
     claude|claudefullpool) CODEX=0 ;;

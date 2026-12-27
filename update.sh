@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Gets the latest version of claudefullpool and codexfullpool from GitHub.
 #   update.sh          install it now
-#   update.sh start    both tools run this at every start: if there is a new version, it asks "update before starting?"
+#   update.sh start    check stable before starting, asking when interactive
+#   update.sh script   check stable before starting without asking
 #                      (without a terminal nobody can answer: then it is installed without the question)
 #   Exit code:  0 = already the latest, or the answer was no,  10 = updated,  1 = could not update (reason on stderr)
 # It never overwrites changes you made to the files: it says so and keeps your version.
@@ -41,6 +42,11 @@ export GIT_TERMINAL_PROMPT=0
 command -v git >/dev/null || { note "git is not installed, so this copy can't update itself."; exit 1; }
 [ -e "$ROOT/.git" ] || { note "$ROOT is not a git clone, so it can't update itself. See the README to install it."; exit 1; }
 branch=$(g symbolic-ref --quiet --short HEAD)
+if [ "$branch" = develop ]; then
+  [ -n "${1:-}" ] && exit 0
+  note "Development builds are manual. Run the development installer again with --develop."
+  exit 1
+fi
 [ "$branch" = main ] || { note "Not on the main branch (${branch:-no branch}), so not updating."; exit 1; }
 old=$(g rev-parse HEAD)
 

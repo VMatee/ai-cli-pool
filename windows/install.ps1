@@ -9,10 +9,10 @@
 #
 # It installs what is missing (Git, Claude Code, Codex, a small Python only for these tools), gets the tools from GitHub and
 # makes the two commands. This file has only ASCII characters: Windows PowerShell 5 would read others wrongly.
-param([string]$Only = "")
+param([string]$Only = "", [switch]$Develop, [switch]$Stable)
 
 & {
-    param([string]$Only, [string]$Here)
+    param([string]$Only, [string]$Here, [switch]$Develop, [switch]$Stable)
     $ErrorActionPreference = "Stop"
     $ProgressPreference = "SilentlyContinue"              # Windows PowerShell 5 downloads very slowly with it
     $PSNativeCommandUseErrorActionPreference = $false
@@ -150,7 +150,37 @@ param([string]$Only = "")
 
     function Invoke-Tool($tool, $words) { & "$Root\windows\python\python.exe" -X utf8 -I "$Root\windows\$tool\$tool.py" @words }
 
+    function Select-Channel {
+        $branch = & $git -C $Root symbolic-ref --quiet --short HEAD
+        if ($Channel -eq "main" -and $branch -eq "main") {
+            Invoke-Tool $tools[0] @("update")
+            return
+        }
+        if ($branch -notin "main", "develop") { throw "Leaving this checkout unchanged. Select main or develop first." }
+        if (-not ($Develop -or $Stable)) { throw "Development copy found. Choose -Stable or -Develop explicitly." }
+        $changes = & $git -C $Root status --porcelain --untracked-files=no
+        if ($changes -or $LASTEXITCODE) { throw "Save your changes in $Root first." }
+        if ((Test-Path -LiteralPath "$env:USERPROFILE\.ai-cli-pool\security.json") -and (Test-Path -LiteralPath "$Root\common\pool_security.py")) {
+            & "$Root\windows\python\python.exe" -X utf8 -I "$Root\common\pool_security.py" | Out-Null
+            if ($LASTEXITCODE) { throw "Unlock the pool before changing versions." }
+        }
+        if (-not (Quietly { & $git -C $Root fetch --quiet origin "refs/heads/${Channel}:refs/remotes/origin/$Channel" })) {
+            throw "Could not fetch $Channel."
+        }
+        if (Quietly { & $git -C $Root show-ref --verify --quiet "refs/heads/$Channel" }) {
+            if (-not (Quietly { & $git -C $Root merge-base --is-ancestor $Channel "origin/$Channel" })) {
+                throw "$Channel has local commits. Nothing changed."
+            }
+            if (-not (Quietly { & $git -C $Root checkout --no-overwrite-ignore $Channel })) { throw "Cannot check out $Channel." }
+        } elseif (-not (Quietly { & $git -C $Root checkout --no-overwrite-ignore --track -b $Channel "origin/$Channel" })) {
+            throw "Cannot create $Channel."
+        }
+        if (-not (Quietly { & $git -C $Root merge --ff-only "origin/$Channel" })) { throw "Cannot fast-forward $Channel." }
+    }
+
     function Install {
+        if ($Develop -and $Stable) { throw "Choose one of -Stable and -Develop." }
+        $Channel = if ($Develop) { "develop" } else { "main" }
         $tools = switch ($Only) {
             "" { "claudefullpool", "codexfullpool" }
             { $_ -in "claude", "claudefullpool" } { , "claudefullpool" }
@@ -180,16 +210,16 @@ param([string]$Only = "")
         $Root = Find-Clone
         if (Test-Path -LiteralPath "$Root\.git") {
             Install-Python
-            Invoke-Tool $tools[0] @("update")                 # it says itself what is wrong
+            Select-Channel
         } elseif (Test-Path -LiteralPath $Root) {
             throw "$Root exists already, but is not a clone of $Repo. Move it away, then run this again."
         } else {
             if (Test-Path -LiteralPath "$Root.new") { Remove-Item -LiteralPath "$Root.new" -Recurse -Force }          # broken off the last time
-            if (-not (Quietly { & $git clone -c core.autocrlf=false $Repo "$Root.new" })) { throw "$Repo could not be downloaded (see above)." }
+            if (-not (Quietly { & $git clone -c core.autocrlf=false --branch $Channel $Repo "$Root.new" })) { throw "$Repo could not be downloaded (see above)." }
             Move-Item -LiteralPath "$Root.new" -Destination $Root
             Install-Python
         }
-        Good "the tools are in $Root ($(& $git -c safe.directory=* -C $Root log -1 --format='version %h, %cs'))"
+        Good "the tools are in $Root ($Channel, $(& $git -c safe.directory=* -C $Root log -1 --format='version %h, %cs'))"
         $null = New-Item -ItemType Directory -Force $Bin
         Add-Path $Bin
         foreach ($tool in $tools) {
@@ -233,4 +263,4 @@ param([string]$Only = "")
         Write-Host "Not installed: $($_.Exception.Message)" -ForegroundColor Red
         $global:LASTEXITCODE = 1
     }
-} -Only $Only -Here $PSScriptRoot
+} -Only $Only -Here $PSScriptRoot -Develop:$Develop -Stable:$Stable
