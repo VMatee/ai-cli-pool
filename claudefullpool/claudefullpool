@@ -55,7 +55,7 @@ ${B}Start${N}    ${D}— in your project folder${N}
   claudefullpool 1,4 startwith 4  start on account 4, then switch to 1 at a limit
   claudefullpool 1                use only account 1
   claudefullpool manual           ask me before switching        ${D}(also: claudefullpool 1,2 manual)${N}
-  claudefullpool resume           choose an old conversation     ${D}(also: claudefullpool 1,2 resume)${N}
+  claudefullpool resume           choose an old conversation     ${D}(also: claudefullpool 1,4 resume startwith 4)${N}
   claudefullpool continue         open the last conversation in this folder
 
   When all accounts are used up, it stands by until one resets and then continues by itself.
@@ -1120,7 +1120,15 @@ main() {
     *) self_update "$@" ;;
   esac
   load_accounts
-  while [ $# -gt 0 ]; do  # what comes before the command: 1,4 / startwith 4 / manual
+  while [ $# -gt 0 ]; do
+    if [ "$1" = resume ]; then
+      if [[ "${2:-}" == *,* ]] && [ -z "$GROUP_ARG" ] && is_group "$2"; then
+        set_group "$2"; set -- resume "${@:3}"
+      fi
+      [ "${2:-}" = startwith ] || break
+      # Parse "resume startwith N" like "startwith N resume", keeping the ID and flags in place.
+      set -- startwith "${3:-}" resume "${@:4}"
+    fi
     case "$1" in
       manual|switchoff|switch-off|ask) MANUAL=1 ;;
       auto|switchon|switch-on) ;;
@@ -1140,9 +1148,6 @@ main() {
     esac
     shift
   done
-  if [ "${1:-}" = resume ] && [[ "${2:-}" == *,* ]] && [ -z "$GROUP_ARG" ] && is_group "$2"; then
-    set_group "$2"; set -- resume "${@:3}"
-  fi
   [ -z "$START_ACCT" ] || in_group "$START_ACCT" || die "$START_ACCT is not one of the accounts $GROUP_ARG."
   case "${1:-}" in
     status|s|--status) cmd_status ;;

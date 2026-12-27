@@ -427,6 +427,10 @@ eq("1,2 manual", chosen("1,2", "manual", "hi"), (["hi"], ["acct1", "acct2"], Tru
 eq("manual 1", chosen("manual", "1"), ([], ["acct1"], True, ""))
 eq("fix 3 resume <id>", chosen("fix", "3", "resume", "abc"), (["--resume", "abc"], [], False, "acct3"))
 eq("1,2 startwith 2 resume", chosen("1,2", "startwith", "2", "resume"), (["--resume"], ["acct1", "acct2"], False, "acct2"))
+eq("1,2 resume startwith 2", chosen("1,2", "resume", "startwith", "2"), (["--resume"], ["acct1", "acct2"], False, "acct2"))
+eq("resume with an ID and flags", chosen("resume", "1,2", "startwith", "2", "abc", "--model", "sonnet"),
+   (["--resume", "abc", "--model", "sonnet"], ["acct1", "acct2"], False, "acct2"))
+eq("leave the prompt after the ID alone", chosen("resume", "abc", "startwith", "2"), (["--resume", "abc", "startwith", "2"], [], False, ""))
 eq("startwith keeps manual", chosen("manual", "startwith", "2", "continue"), (["--continue"], [], True, "acct2"))
 eq("resume hint with startwith", tool.resume_hint(SID), f"claudefullpool startwith 2 manual resume {SID}")
 eq("resume 1,2", chosen("resume", "1,2"), (["--resume"], ["acct1", "acct2"], False, ""))

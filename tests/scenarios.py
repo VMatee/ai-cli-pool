@@ -110,44 +110,54 @@ def only_1_2(pc):
 
 @scenario(accounts=3)
 def startwith_errors(pc):
-    for args in (("startwith",), ("startwith", "0"), ("startwith", "1,2"), ("startwith", "resume")):
+    for args in (("startwith",), ("startwith", "0"), ("startwith", "1,2"), ("startwith", "resume"),
+                 ("resume", "startwith"), ("resume", "startwith", "0")):
         said = pc.run(*args)
         pc.check(f"{' '.join(args)} needs a single account", f"{pc.tool} 1,4 startwith 4" in said, said)
-    for args in (("1,3", "startwith", "2"), ("startwith", "2", "resume", "1,3")):
+    for args in (("1,3", "startwith", "2"), ("startwith", "2", "resume", "1,3"), ("1,3", "resume", "startwith", "2")):
         said = pc.run(*args)
         pc.check("the starting account must be in the group", "acct2 is not one of the accounts 1,3" in said, said)
     said = pc.run("startwith", "9")
     pc.check("unknown starting account", f"{pc.tool} login 9" in said, said)
     said = pc.run("fix", "1", "startwith", "2")
     pc.check("conflicting starting accounts are refused", "only once" in said, said)
+    said = pc.run("startwith", "1", "resume", "startwith", "2")
+    pc.check("cannot choose twice across resume", "only once" in said, said)
 
 
 @scenario(accounts=4)
 def startwith_resume(pc):
+    def resume_on_four(*args):
+        window = pc.window("1,4", *args)
+        pc.check(f"{' '.join(args)} opens the list", window.see("enter to resume", "Number to open"))
+        if pc.program == "claude":
+            window.key("enter")
+        else:
+            window.type("1")
+        pc.check("opens the saved conversation on acct4", window.see(*pc.ready) and pc.starts_on(4, window))
+        return window
+
     window = pc.open("1", "remember this conversation")
     window.see("ANSWER-FROM-acct-1")
     window.wait(1)
     again = pc.leave(window)
     pc.quota(2, used=0)
-    window = pc.window("1,4", "startwith", "4", "resume")
-    pc.check("resume still opens the list", window.see("enter to resume", "Number to open"))
-    if pc.program == "claude":
-        window.key("enter")
-    else:
-        window.type("1")
-    pc.check("opens the saved conversation on acct4", window.see(*pc.ready) and pc.starts_on(4, window))
+    window = resume_on_four("startwith", "4", "resume")
     window.type("carry on")
     pc.check("acct4 answers with the earlier conversation", window.see("ANSWER-FROM-acct-4")
              and "remember this conversation" in pc.last_request())
     window.wait(1)
+    hint = pc.leave(window)
+    pc.check("the hint keeps the group and starting account", hint == ["1,4", "startwith", "4", *again[1:]], hint)
+    window = resume_on_four("resume", "startwith", "4")
+    pc.check("both orders resume the same chat", window.see("ANSWER-FROM-acct-4"))
     pc.quota(4, used=100)
     window.type("finish this")
     pc.check("at the limit acct1 takes over", soon(lambda: pc.requests(1) == 2, 30, window))
     pc.check("the conversation stays intact", all(text in pc.last_request() for text in ("ANSWER-FROM-acct-4", "finish this")))
     pc.check("no other account was used", pc.requests(2) == pc.requests(3) == 0)
     window.wait(1)
-    hint = pc.leave(window)
-    pc.check("the hint keeps the group and starting account", hint == ["1,4", "startwith", "4", *again[1:]], hint)
+    pc.check("both orders give the same resume command", pc.leave(window) == hint)
 
 
 @scenario()

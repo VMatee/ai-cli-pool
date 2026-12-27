@@ -110,11 +110,15 @@ Type these after `claudefullpool` or `codexfullpool`:
 
 You can combine them: `claudefullpool 1,2 manual`, `codexfullpool 1,2 resume`.
 
-To resume a conversation on account 4 and keep account 1 available, run either command below.
+You can put `startwith 4` before or after `resume`. Both orders start on account 4 and keep
+account 1 available for switching.
 
 ```bash
 codexfullpool 1,4 startwith 4 resume
+codexfullpool 1,4 resume startwith 4
+
 claudefullpool 1,4 startwith 4 resume
+claudefullpool 1,4 resume startwith 4
 ```
 
 Choose a conversation from the list. If account 4 is already out of quota, the conversation

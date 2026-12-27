@@ -79,7 +79,7 @@ HELP = f"""{B}codexfullpool{N} — Codex on several ChatGPT accounts, in yolo mo
   codexfullpool 1,4 startwith 4  start on account 4, then switch to 1 at a limit
   codexfullpool 1                use only account 1
   codexfullpool manual           ask me before switching        {D}(also: codexfullpool 1,2 manual){N}
-  codexfullpool resume           choose an old conversation     {D}(also: codexfullpool 1,2 resume){N}
+  codexfullpool resume           choose an old conversation     {D}(also: codexfullpool 1,4 resume startwith 4){N}
   codexfullpool continue         open the last conversation in this folder
 
   When all accounts are used up, it stands by until one resets and then continues by itself.
@@ -1299,7 +1299,14 @@ def numbers_in(word):
 def main(args):
     only = start_account = None
     manual = fixed = False
-    while args:                                         # what comes before the command: 1,4 / startwith 4 / manual
+    while args:
+        if args[0] == "resume":
+            if not only and len(args) > 1 and "," in args[1] and numbers_in(args[1]):
+                only = numbers_in(args.pop(1))          # "resume 1,2"
+            if args[1:2] != ["startwith"]:
+                break
+            # Parse "resume startwith N" like "startwith N resume", keeping the ID and flags in place.
+            args = [*args[1:3], "resume", *args[3:]]
         if numbers_in(args[0]) and only is None:
             only = numbers_in(args.pop(0))
         elif args[0] in ("manual", "switchoff"):
@@ -1316,8 +1323,6 @@ def main(args):
         else:
             break
     word = args[0] if args else ""
-    if word == "resume" and not only and len(args) > 1 and "," in args[1] and numbers_in(args[1]):
-        only = numbers_in(args.pop(1))                  # "resume 1,2"
     if start_account and only and start_account not in only:
         die(f"{acct(start_account)} is not one of the accounts {','.join(map(str, only))}.")
     options = Options(only, manual, start_account, fixed)

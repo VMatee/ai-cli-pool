@@ -422,6 +422,9 @@ reset_world; printf 'quit\n' > "$FAKE_DIR/plan"
 (cd "$WORK" && timeout 30 "$POOL/claudefullpool" resume abc-123) > /dev/null 2>&1
 has "claudefullpool resume <id> → that conversation" "$(call 1)" "--resume abc-123"
 reset_world; printf 'quit\n' > "$FAKE_DIR/plan"
+(cd "$WORK" && timeout 30 "$POOL/claudefullpool" 1,2 resume startwith 2 abc-123 --model sonnet) > /dev/null 2>&1
+has "resume startwith keeps the ID and flags" "$(call 1)" "1|$A2||--dangerously-skip-permissions --resume abc-123 --model sonnet"
+reset_world; printf 'quit\n' > "$FAKE_DIR/plan"
 (cd "$WORK" && timeout 30 "$POOL/claudefullpool" continue) > /dev/null 2>&1
 has "claudefullpool continue → the last conversation" "$(call 1)" "--continue"
 reset_world; usage acct1 50; printf 'quit\n' > "$FAKE_DIR/plan"

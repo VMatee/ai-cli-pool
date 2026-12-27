@@ -49,7 +49,7 @@ HELP = f"""{B}claudefullpool{N} — Claude Code on several accounts, in yolo mod
   claudefullpool 1,4 startwith 4  start on account 4, then switch to 1 at a limit
   claudefullpool 1                use only account 1
   claudefullpool manual           ask me before switching        {D}(also: claudefullpool 1,2 manual){N}
-  claudefullpool resume           choose an old conversation     {D}(also: claudefullpool 1,2 resume){N}
+  claudefullpool resume           choose an old conversation     {D}(also: claudefullpool 1,4 resume startwith 4){N}
   claudefullpool continue         open the last conversation in this folder
 
   When all accounts are used up, it stands by until one resets and then continues by itself.
@@ -1190,7 +1190,14 @@ def main(words):
         return update.now()
     if first not in QUIET and not INSIDE:           # everything that starts Claude first looks for a new version
         update.at_start(SCRIPT, words, ask=not has_flag(words, "-p", "--print"))
-    while words:                                    # what comes before the command: 1,4 / startwith 4 / manual
+    while words:
+        if words[0] == "resume":
+            if not Chosen.group and len(words) > 1 and "," in words[1] and is_group(words[1]):
+                set_group(words.pop(1))             # "resume 1,2"
+            if words[1:2] != ["startwith"]:
+                break
+            # Parse "resume startwith N" like "startwith N resume", keeping the ID and flags in place.
+            words = ["startwith", words[2] if len(words) > 2 else "", "resume", *words[3:]]
         if words[0] in ("manual", "switchoff", "switch-off", "ask"):
             Chosen.manual = True
         elif words[0] in ("startwith", "fix", "use"):
@@ -1213,8 +1220,6 @@ def main(words):
             set_group(words[0])
         words = words[1:]
     word, rest = (words[0], words[1:]) if words else ("", [])
-    if word == "resume" and rest and "," in rest[0] and not Chosen.group and is_group(rest[0]):
-        set_group(rest.pop(0))
     if Chosen.start_account and not pool.in_group(Chosen.start_account):
         die(f"{Chosen.start_account} is not one of the accounts {Chosen.group}.")
     if word == "resume":
