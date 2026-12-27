@@ -42,8 +42,12 @@ cmd_help() {
   cat <<EOF
 ${B}claudefullpool${N} — Claude Code on several accounts, in yolo mode (full permission, no questions)
 
-${B}Log in${N}   ${D}— once for each account${N}
-  claudefullpool login 1          log in account 1   (login 2, login 3, … the same way)
+${B}Accounts${N}
+  claudefullpool login            add an account at the first free number
+  claudefullpool login 1          log in or replace account 1
+  claudefullpool accounts         see emails, move accounts up or down, or log out
+  claudefullpool move 3 up        move account 3 up   (also: move 3 down, move 3 1)
+  claudefullpool logout           choose an account to sign out   (also: logout 2)
 
 ${B}Start${N}    ${D}— in your project folder${N}
   claudefullpool                  use the account with the most quota left; switch by itself at a limit
@@ -304,7 +308,7 @@ stand_by() {              # [account] [conversation] — wait until an account (
       [ -z "$sid" ] || save_run "$sid" "${LAST_ACCT:-}" true
       if [ -n "$only" ]; then what="$only is"; elif [ -n "$CLAUDEFULLPOOL_ONLY" ] && [[ "$CLAUDEFULLPOOL_ONLY" != *" "* ]]; then what="$CLAUDEFULLPOOL_ONLY is"; fi
       for a in ${only:-"${ACC_NAMES[@]}"}; do
-        in_group "$a" && [ -f "$STATE_DIR/limited/$a" ] && [ "$(limited_reason "$a")" = login ] && out=$a
+        in_group "$a" && [ "$(limited_reason "$a")" = login ] && out=$a
       done
       printf '\r%50s\r' ''
       if [ -n "$PICK_WAIT_UNTIL" ]; then
@@ -440,6 +444,10 @@ cmd_run() {               # claude-args...
     die "Start claudefullpool from a normal terminal window, not inside Claude. (Inside Claude you can use:  ! claudefullpool status  /  log  /  switch)"
   fi
   [ -n "$CLAUDE_BIN" ] && [ -x "$CLAUDE_BIN" ] || die "Claude Code is not installed. Install everything with:  $INSTALL"
+  # Hold the same shared lock as Order.in_use, including while waiting for the first account.
+  mkdir -p "$STATE_DIR" && exec 7>>"$STATE_DIR/account-order.in-use" || die "Could not open the account lock."
+  flock -sn 7 || die "Account numbers are changing in another terminal. Try again in a moment."
+  load_accounts
   check_accounts
   if [ "$YOLO" = 1 ]; then
     problem=$(yolo_problem)
@@ -504,7 +512,7 @@ cmd_run() {               # claude-args...
 
     # 3) run Claude
     LAST_ACCT=$acct
-    run_claude "$acct" "${args[@]}"
+    run_claude "$acct" "${args[@]}" 7>&-
     rc=$?
 
     # 4) a hook asked to move the conversation? then loop, otherwise we are done
@@ -605,8 +613,11 @@ cmd_status() {
   say "${B}Claude account pool${N}  ${D}$(LC_ALL=C date '+%a %H:%M')${N}"
   say ""
   printf "  ${D}%-9s %-8s %-10s %-10s %-8s %-10s %s${N}\n" "ACCOUNT" "5H LEFT" "5H RESETS" "WEEK USED" "WINDOWS" "UPDATED" "STATUS"
+  local listed=0
   for i in "${!ACC_NAMES[@]}"; do
     a=${ACC_NAMES[$i]}; dir=${ACC_DIRS[$i]}
+    [ -z "${SIGNED_OUT[$a]}" ] || [ -f "$dir/.credentials.json" ] || continue
+    listed=1
     prob=$(account_problem "$a")
     account_free_at "$a"
     lu=$FREE_AT
@@ -626,6 +637,7 @@ cmd_status() {
     esac
     printf "  %-9s %-8s %-10s %-10s %-8s %-10s %s\n" "$a" "$left" "$r5txt" "$week" "$run" "$upd" "$status"
   done
+  [ "$listed" = 1 ] || say "  No accounts logged in. Run claudefullpool login"
   for f in "$STATE_DIR"/runs/*.json; do
     [ -f "$f" ] || continue
     IFS='|' read -r sid acct lp waiting mode cwd < <(jq -r '[.session_id, .account, (.launcher_pid | tostring), (.waiting // false | tostring), (.mode // "auto"), .cwd] | map(. // "") | join("|")' "$f")
@@ -649,7 +661,7 @@ cmd_reset() {
     info "Forgot all limits and quota numbers."
   else
     account_dir "$1" >/dev/null || die "Unknown account '$1'."
-    rm -f "$STATE_DIR/limited/$1" "$STATE_DIR/usage/$1.json"
+    clear_usage "$1"
     info "Forgot $1's limit and quota numbers."
   fi
 }
@@ -670,7 +682,7 @@ seen_ago() {              # hook event -> "3m ago" / "never"
 }
 
 cmd_doctor() {
-  local i a dir gj s v plan email issues=0
+  local i a dir gj s v plan email issues=0 listed=0
   local -A seen=()
   say "${B}General${N}"
   if command -v jq >/dev/null; then say "  $OK jq"; else say "  $BAD jq is missing — run install.sh again"; issues=$((issues + 1)); fi
@@ -689,6 +701,8 @@ cmd_doctor() {
   scan_running
   for i in "${!ACC_NAMES[@]}"; do
     a=${ACC_NAMES[$i]}; dir=${ACC_DIRS[$i]}; gj=$(global_json "$dir"); s="$dir/settings.json"
+    [ -z "${SIGNED_OUT[$a]}" ] || [ -f "$dir/.credentials.json" ] || continue
+    listed=1
     say ""
     say "${B}$a${N}  $(pretty_path "$dir")"
     if [ ! -d "$dir" ]; then say "  $BAD not logged in — run: claudefullpool login $(short "$a")"; issues=$((issues + 1)); continue; fi
@@ -733,6 +747,7 @@ cmd_doctor() {
     [ "${RUNNING[$dir]:-0}" -gt 0 ] && say "  ${D}· ${RUNNING[$dir]} Claude window(s) open on this account${N}"
   done
   say ""
+  if [ "$listed" = 0 ]; then say "  $BAD No accounts logged in. Run claudefullpool login"; issues=$((issues+1)); fi
   if [ "$issues" -eq 0 ]; then say "${GRN}All good.${N} Start with: ${B}claudefullpool${N}"
   else say "${YEL}$issues thing(s) to fix — see ✗ above.${N}"; fi
 }
@@ -741,7 +756,7 @@ cmd_doctor() {
 
 accounts_header() {
   echo "# One Claude account per line:   name   config-folder"
-  echo "# Add one with:  claudefullpool login 2"
+  echo "# Add one with:  claudefullpool login     See current numbers:  claudefullpool accounts"
 }
 
 create_accounts_file() {
@@ -910,7 +925,7 @@ login_email() {           # config folder -> the Claude login it uses (empty if 
 }
 
 new_account() {           # name [config-folder] — a new line in accounts.conf, with the same settings as the main account
-  local name=$1 dir=${2:-} full
+  local name=${PROFILE[$1]:-$1} dir=${2:-} full
   if [ -z "$dir" ]; then
     if [ "$name" = acct1 ]; then dir="~/.claude"
     elif [[ "$name" =~ ^acct([0-9]+)$ ]]; then dir="~/.claude-account${BASH_REMATCH[1]}"
@@ -923,18 +938,44 @@ new_account() {           # name [config-folder] — a new line in accounts.conf
     if [ -f "$SHARED_HOME/settings.json" ]; then cp "$SHARED_HOME/settings.json" "$full/settings.json"; else echo '{}' > "$full/settings.json"; fi
   fi
   if [ -s "$ACCOUNTS_FILE" ] && [ -n "$(tail -c1 "$ACCOUNTS_FILE")" ]; then echo >> "$ACCOUNTS_FILE"; fi
-  printf '%-9s %s\n' "$name" "$dir" >> "$ACCOUNTS_FILE"
+  printf '%-9s %s\n' "$name" "$dir" >> "$ACCOUNTS_FILE" || die "Could not save $ACCOUNTS_FILE."
   load_accounts
-  setup_account "$name"
+  setup_account "$1"
 }
 
-cmd_login() {             # account [claude auth login options, e.g. --email you@example.com]
+clear_usage() {
+  local profile=${PROFILE[$1]:-$1}
+  rm -f "$STATE_DIR/limited/$profile" "$STATE_DIR/usage/$profile.json" "$STATE_DIR/claims/$profile".*
+}
+
+first_free() {            # an expired or unreadable login is still someone's account
+  local n=1 dir profile
+  while :; do
+    if ! dir=$(account_dir "acct$n"); then
+      profile=${PROFILE[acct$n]:-acct$n}
+      dir="$HOME/.claude-account${profile#acct}"
+      [ "$profile" != acct1 ] || dir="$HOME/.claude"
+      if account_of_dir "$dir" >/dev/null; then n=$((n+1)); continue; fi
+    fi
+    if [ ! -e "$dir/.credentials.json" ] && [ -z "$(login_email "$dir")" ] &&
+       ! jq -e '.primaryApiKey' "$(global_json "$dir")" >/dev/null 2>&1; then
+      echo "acct$n"; return
+    fi
+    n=$((n+1))
+  done
+}
+
+cmd_login() {             # [account] [claude auth login options, e.g. --email you@example.com]
   local name=${1:-} dir p old new i other open
-  [[ "$name" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]] || die "Which account? For example:  claudefullpool login 1"
-  shift
+  if [[ -z "$name" || "$name" = -* ]]; then name=""
+  else
+    [[ "$name" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ && ! "$name" =~ ^acct0[0-9]*$ ]] || die "Usage: claudefullpool login [NUMBER]"
+    shift
+  fi
   need_terminal login "$(short "$name")"
   [ -n "$CLAUDE_BIN" ] || die "Claude Code is not installed. Install everything with:  $INSTALL"
   if [ ${#ACC_NAMES[@]} -eq 0 ]; then cmd_setup; fi
+  [ -n "$name" ] || name=$(first_free)
   account_dir "$name" >/dev/null || new_account "$name"
   dir=$(account_dir "$name")
   clean_env
@@ -961,9 +1002,9 @@ cmd_login() {             # account [claude auth login options, e.g. --email you
   finish_first_start "$dir"
 
   new=$(login_email "$dir")
-  if [ "$(limited_reason "$name")" = login ]; then rm -f "$STATE_DIR/limited/$name"; fi
+  if [ "$(limited_reason "$name")" = login ]; then rm -f "$STATE_DIR/limited/${PROFILE[$name]:-$name}"; fi
   if [ -n "$new" ] && [ "$new" != "$old" ]; then
-    rm -f "$STATE_DIR/limited/$name" "$STATE_DIR/usage/$name.json"      # those numbers were the old login's
+    clear_usage "$name"                    # those numbers were the old login's
   fi
   log_event "LOGIN  $name logged in"
   say ""
@@ -981,6 +1022,49 @@ cmd_login() {             # account [claude auth login options, e.g. --email you
     *"extra usage"*) warn "$name: $p. Turn it off on claude.ai (Settings → Usage), then run: claudefullpool login $(short "$name")" ;;
     *) warn "$name: $p" ;;
   esac
+}
+
+account_rows() {          # private input to the account menu. No credentials in the command line.
+  local i dir default
+  for i in "${!ACC_NAMES[@]}"; do
+    dir=${ACC_DIRS[$i]}
+    [ -f "$dir/.credentials.json" ] && [ "$(account_problem "${ACC_NAMES[$i]}")" != "not logged in" ] || continue
+    default=0
+    is_default_dir "$dir" && default=1
+    printf '%s\0%s\0%s\0' "${ACC_NAMES[$i]}" "$default" "$(login_email "$dir")"
+  done
+}
+
+accounts_busy() {
+  local f
+  for f in "$STATE_DIR"/runs/*.json; do
+    [ -f "$f" ] && is_launcher "$(jq -r '.launcher_pid // 0' "$f")" && return 0
+  done
+  return 1
+}
+
+logout_account() {
+  local dir
+  dir=$(account_dir "$1") || return 1
+  [ -n "$CLAUDE_BIN" ] || die "Claude Code is not installed."
+  scan_running
+  [ "${RUNNING[$dir]:-0}" -eq 0 ] || die "Close the Claude windows on $1 first (/exit)."
+  clean_env
+  claude_as "$dir" auth logout </dev/null || return 1
+  [ "$(account_problem "$1")" = "not logged in" ] || return 1
+  clear_usage "$1"
+  log_event "LOGOUT $1 logged out"
+}
+
+cmd_accounts() {
+  command -v python3 >/dev/null || die "The account menu needs Python 3.9 or newer. Run the installer again."
+  python3 -I "$CLONE/common/accounts.py" "$SELF" "$STATE_DIR" "$@"
+}
+
+lock_accounts() {
+  mkdir -p "$STATE_DIR" && exec 8>>"$STATE_DIR/account-order.lock" || die "Could not open the account lock."
+  flock -n 8 || die "Accounts are being edited in another terminal. Try again when it finishes."
+  load_accounts
 }
 
 cmd_add() {               # name [config-folder] — like "login", for an account with its own name or folder
@@ -1026,7 +1110,7 @@ cmd_uninstall() {
 main() {
   local name
   case "${1:-}" in        # everything that starts Claude first looks for a new version
-    status|s|--status|switch|add|login|reset|log|logs|setup|doctor|uninstall|help|-h|--help) ;;
+    status|s|--status|switch|add|login|logout|accounts|move|reset|log|logs|setup|doctor|uninstall|help|-h|--help) ;;
     update) cmd_update; return ;;
     *) self_update "$@" ;;
   esac
@@ -1040,7 +1124,7 @@ main() {
                known_account "$FIX_ACCT"
                shift ;;
       *) [ -z "$GROUP_ARG" ] && is_group "$1" || break
-         [ "${2:-}" != login ] || { set -- login "$1" "${@:3}"; break; }        # "claudefullpool 1 login"
+         case "${2:-}" in login|logout) set -- "$2" "$1" "${@:3}"; break ;; esac
          set_group "$1" ;;
     esac
     shift
@@ -1053,7 +1137,9 @@ main() {
                     if [[ "${1:-}" == *,* ]] && [ -z "$GROUP_ARG" ] && is_group "$1"; then set_group "$1"; shift; fi
                     cmd_run --resume "$@" ;;                 # no id = Claude's list of conversations
     continue)       shift; cmd_run --continue "$@" ;;
+    accounts|move|logout) cmd_accounts "$@" ;;
     login|add|reset) name=$1; shift
+                    [ "$name" = reset ] || lock_accounts
                     case "${1:-}" in ""|-*) ;; *) set -- "$(acct_name "$1")" "${@:2}" ;; esac
                     "cmd_$name" "$@" ;;
     log|logs)       shift; cmd_log "$@" ;;

@@ -4,7 +4,7 @@ SELF=$(readlink -f "${BASH_SOURCE[0]}")
 DIR=$(dirname "$SELF")
 
 case "${1:-}" in
-  login|status|s|--status|switch|doctor|log|uninstall|help|-h|--help) ;;      # these don't start Codex
+  login|logout|accounts|move|status|s|--status|switch|doctor|log|uninstall|help|-h|--help) ;;      # these don't start Codex
   update)
     "$DIR/../update.sh"; rc=$?
     [ "$rc" -eq 0 ] && echo "Already the latest version ($(git -C "$DIR" log -1 --format='%h, %cs'))"

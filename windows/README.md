@@ -22,7 +22,8 @@ Only one of the two, `claude` or `codex` at the end:
 ```
 
 It installs what is missing: Git, Claude Code, Codex, and a small Python that only these tools use. Then
-open a new terminal and log in: `claudefullpool login 1`, `codexfullpool login 1`, …
+open a new terminal. Run `claudefullpool login` or `codexfullpool login` once per account.
+Use `accounts` for the [terminal menu](../README.md#3-manage-accounts) and `logout` to sign out.
 
 The commands work in PowerShell, in the old command window (cmd) and in Git Bash.
 
@@ -68,7 +69,7 @@ Your logins and conversations stay.
 | `tests/` | the tests |
 | `python/` | the small Python, only on PCs where it is installed |
 
-Nothing here is used on Linux, and nothing outside of this folder is used on Windows, except by the tests.
+Both platforms use [../common/accounts.py](../common/accounts.py) for account numbers and the terminal menu.
 
 - `windows/tests/run.sh` tests this version on Linux, where a stand-in plays the part of Windows.
 - `python windows/tests/quick.py` and `python windows/tests/run.py` test it on a real Windows.

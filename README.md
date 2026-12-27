@@ -38,23 +38,45 @@ the two commands. Then open a new terminal. You can run it again at any time.
 
 ## 2. Log in
 
-Once for each account. A browser page opens; use a different account for each number.
-You can have as many as you like: `login 3`, `login 4`, …
+Run the command for your tool once per account. Each time, sign in with a different
+account in the browser. The pool chooses the first free number for you.
 
 ```bash
-claudefullpool login 1
-claudefullpool login 2
+claudefullpool login
 ```
 
 ```bash
-codexfullpool login 1
-codexfullpool login 2
+codexfullpool login
 ```
 
 At a switch the next account gets the whole conversation, also what was read from your files. So use
 only accounts together that may see the same work.
 
-## 3. Start
+## 3. Manage accounts
+
+Run `claudefullpool accounts` or `codexfullpool accounts` to see the numbers and emails.
+The two tools keep separate lists. Close that tool's pool windows before saving changes or signing out.
+
+```
+  codexfullpool  /  Accounts      2 of 3
+
+   acct1      home@example.com  [default profile]
+ > acct2      work@example.com
+   acct3      team@example.com
+
+  ↑ ↓  select    u  move up    d  move down
+  l  log out     Enter or q  done
+```
+
+- Use **↑** and **↓** to select a row. Press **u** or **d** to move it. **Enter** saves the new numbers and **q** discards the preview.
+- Press **l** to log out, or run `logout` to open the picker directly. Check the email and type **y** to confirm. Enter cancels.
+- **Numbers close up automatically.** If you log out of 2 in a list of 1, 2, 3, the old 3 becomes 2.
+  Your next `login` gets 3. Use `login 2` only when you want that particular slot, since it can replace an existing login.
+- Conversations, settings and profile folders stay in place. Signing out of the row marked
+  `[default profile]` also signs out plain `claude` or `codex`, even if you moved it away from number 1.
+- Use the new numbers in commands and scripts. Automatic selection still uses the account with the most quota left.
+
+## 4. Start
 
 In your project folder, type `claudefullpool` or `codexfullpool`. That's all.
 
@@ -70,7 +92,13 @@ Type these after `claudefullpool` or `codexfullpool`:
 | `manual` | ask me before switching |
 | `resume` | choose an old conversation and go on with it |
 | `continue` | open the last conversation in this folder |
+| `login` | add an account at the first free number |
 | `login 1` | log in account 1, or give it another login |
+| `accounts` | show the menu for moving accounts and signing out |
+| `accounts list` | print account numbers and emails without opening the menu |
+| `move 3 up` | move account 3 up one place immediately. Also accepts `move 3 down` or `move 3 1` to put it first |
+| `logout` | choose an account to sign out, or use `logout 2` to confirm a specific account |
+| `logout 2 --yes` | sign out the current number 2 without a prompt. Check the number before using this in a script |
 | `status` | quota of every account |
 | `switch` | move the open conversation to another account now (`switch 2` = to account 2) |
 | `update` | get the latest version now, without a question |
@@ -132,6 +160,7 @@ Change things only there.
 |---|---|
 | `claudefullpool/` | the program for Claude Code, its [guide](claudefullpool/README.md) and its quick tests |
 | `codexfullpool/` | the program for Codex and its [guide](codexfullpool/README.md) |
+| `common/accounts.py` | account numbers and the terminal menu for both tools on both platforms |
 | `tests/` | the tests of both with the real Claude Code and the real Codex |
 | `install.sh`, `update.sh` | the installer and the update of both |
 | `windows/` | the same two tools for Windows, with their own programs, installer and tests: [guide](windows/README.md) |

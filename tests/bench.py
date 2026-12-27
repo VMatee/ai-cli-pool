@@ -159,6 +159,7 @@ class PC:
         """Put the tool and the program on this PC."""
         command = self.home / f".local/share/ai-cli-pool/{self.tool}/{self.tool}"
         self.start, self.files, self.program_file = [str(command)], command.parent, self.bin / self.program
+        shutil.copytree(REPO / "common", self.files.parent / "common", ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copytree(REPO / self.tool, self.files, ignore=shutil.ignore_patterns("state", "accounts.conf", "pool.conf", "tests"))
         self.program_file.symlink_to(os.environ["PROGRAM"])
         (self.bin / self.tool).symlink_to(command)

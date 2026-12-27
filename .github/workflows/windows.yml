@@ -3,7 +3,7 @@ name: Windows
 on:
   push:
     branches: [main, windows-test]
-    paths: [windows/**, tests/**, .github/workflows/windows.yml]
+    paths: [windows/**, common/**, tests/**, .github/workflows/windows.yml]
   workflow_dispatch:
 permissions:
   contents: read

@@ -21,7 +21,7 @@ if [ -z "$TEST_SECTION" ]; then              # every section runs in its own pro
   exit
 fi
 
-unset ${!CLAUDEPOOL_*} ${!CLAUDEFULLPOOL_*} ${!CLAUDE*} ${!ANTHROPIC_*} ${!POOL_*}      # nothing from the shell that runs the tests
+unset ${!CODEXFULLPOOL_*} ${!CLAUDEPOOL_*} ${!CLAUDEFULLPOOL_*} ${!CLAUDE*} ${!ANTHROPIC_*} ${!POOL_*}      # nothing from the shell that runs the tests
 export HOME="$T/home" FAKE_DIR="$T/fake"
 export CLAUDEFULLPOOL_HOME="$POOL" CLAUDEFULLPOOL_STATE="$T/state" CLAUDEFULLPOOL_ACCOUNTS="$T/accounts.conf"
 export CLAUDEFULLPOOL_CONF="$T/pool.conf" CLAUDEFULLPOOL_CLAUDE_BIN="$HERE/fake-claude"
@@ -528,8 +528,37 @@ check "… sharing the conversations" test -L "$HOME/.claude-account4/projects"
 eq "… and Claude is not opened for it" "$(calls)" 0
 has "a login refused by Claude is cleared by logging in again" "$(mkdir -p "$STATE/limited"; echo "9999999999 login" > "$STATE/limited/acct2"; FAKE_LOGIN_EMAIL=one@example.com tty_run "$POOL/claudefullpool" login 2 > /dev/null 2>&1; ls "$STATE/limited" | wc -l)" 0
 has "cancelled login: says so" "$(FAKE_LOGIN_EMAIL=fail tty_run "$POOL/claudefullpool" login 2 2>&1)" "did not finish"
-has "login without a number: asks which" "$(tty_run "$POOL/claudefullpool" login 2>&1)" "claudefullpool login 1"
+has "login without a number reuses the cancelled slot" "$(tty_run "$POOL/claudefullpool" login 2>&1 | plain)" "acct2 is logged in as new@example.com"
 sed -i '/acct4/d' "$CLAUDEFULLPOOL_ACCOUNTS"
+fi
+
+# =====================================================================
+if section "Account numbers, quota history and logout"; then
+reset_world; usage acct1 75; usage acct2 15; limit acct3 600
+make_account "$HOME/.claude-work" work@example.com
+echo "work ~/.claude-work" >> "$CLAUDEFULLPOOL_ACCOUNTS"
+cp "$CLAUDEFULLPOOL_ACCOUNTS" "$T/before"
+out=$(claudefullpool move 3 1)
+has "new number for the moved account" "$out" "acct1      three@example.com"
+has "a custom name stays the same" "$out" "work       work@example.com"
+has "the limit follows the profile" "$(claudefullpool status | grep 'acct1 ')" "used up"
+has "… and the usage follows it too" "$(claudefullpool status | grep 'acct2 ')" "25%"
+claudefullpool reset 2 >/dev/null 2>&1
+check "reset uses the new number" test ! -f "$STATE/usage/acct1.json"
+check "other numbers are untouched" test -f "$STATE/usage/acct2.json"
+out=$(CLAUDEFULLPOOL_CLAUDE_BIN=/bin/false claudefullpool logout 1 --yes 2>&1)
+has "does not claim a failed logout succeeded" "$out" "Logout did not finish"
+has "no renumbering after failure" "$(claudefullpool accounts list)" "acct1      three@example.com"
+check "still limited after failure" test -f "$STATE/limited/acct3"
+out=$(claudefullpool logout 1 --yes)
+has "numbers close up" "$out" "acct1      one@example.com"
+check "only the selected profile signed out" test ! -e "$A3/.credentials.json"
+check "its old limit was cleared" test ! -e "$STATE/limited/acct3"
+check "custom settings are preserved" cmp "$T/before" "$CLAUDEFULLPOOL_ACCOUNTS"
+has "named account can log out too" "$(claudefullpool logout work --yes)" "Logged out work"
+has "an invalid move does nothing" "$(claudefullpool move 1 up 2>&1)" "No numbers changed"
+has "login without a number fills the free slot" "$(tty_run "$POOL/claudefullpool" login 2>&1 | plain)" "acct3 is logged in"
+check "a new login is in the right folder" test -f "$A3/.credentials.json"
 fi
 
 # =====================================================================
@@ -721,7 +750,7 @@ export GIT_CONFIG_GLOBAL="$T/gitconfig" GIT_CONFIG_NOSYSTEM=1
 git config --file "$T/gitconfig" user.name t; git config --file "$T/gitconfig" user.email t@example.com
 UP="$T/upstream" CL="$T/clone"
 mkdir -p "$UP/claudefullpool"
-cp -r "$POOL/../update.sh" "$POOL/../codexfullpool" "$UP/"
+cp -r "$POOL/../common" "$POOL/../update.sh" "$POOL/../codexfullpool" "$UP/"
 cp -r "$POOL/claudefullpool" "$POOL/lib" "$POOL/hooks" "$POOL/pool.conf.example" "$UP/claudefullpool/"
 printf 'state/\naccounts.conf\npool.conf\n__pycache__/\n' > "$UP/.gitignore"
 git -C "$UP" init -q; git -C "$UP" symbolic-ref HEAD refs/heads/main
@@ -789,7 +818,7 @@ if git -C "$POOL/.." cat-file -e "$OLD" 2>/dev/null; then
   "$CL/claudepool/claudepool" setup > /dev/null 2>&1
   has "before: the old version is installed" "$(jq -r '.hooks.Stop[].hooks[].command' "$A2/settings.json")" "$CL/claudepool/hooks/stop.sh"
   sed -i 's/^SWITCH_AT=.*/SWITCH_AT=77/' "$CL/claudepool/pool.conf"; echo '{"five_hour":{"used":12}}' > "$CL/claudepool/state/usage/acct2.json"
-  (cd "$UP" && git rm -rq . && cp -r "$POOL/../codexfullpool" "$POOL/../update.sh" "$POOL/../install.sh" "$POOL/../.gitignore" . && mkdir claudefullpool \
+  (cd "$UP" && git rm -rq . && cp -r "$POOL/../common" "$POOL/../codexfullpool" "$POOL/../update.sh" "$POOL/../install.sh" "$POOL/../.gitignore" . && mkdir claudefullpool \
     && cp -r "$POOL/claudefullpool" "$POOL/lib" "$POOL/hooks" "$POOL/pool.conf.example" claudefullpool/ && git add -A && git commit -qm "new name")
   (cd "$WORK" && timeout 60 claudepool "two words" > /dev/null 2>&1 < /dev/null)
   eq "after the update the old name does not start any more" "$(calls)" 0
@@ -819,7 +848,7 @@ git config --file "$T/gitconfig" user.name t; git config --file "$T/gitconfig" u
 unset CLAUDEFULLPOOL_HOME CLAUDEFULLPOOL_STATE CLAUDEFULLPOOL_ACCOUNTS CLAUDEFULLPOOL_CONF CLAUDEFULLPOOL_CLAUDE_BIN POOL_NO_UPDATE
 ln -s "$HERE/fake-claude" "$T/bin/claude"; printf '#!/bin/sh\necho codex-cli 0.180.0\n' > "$T/bin/codex"; chmod +x "$T/bin/codex"
 UP="$T/upstream"; mkdir "$UP"; git -C "$UP" init -q; git -C "$UP" symbolic-ref HEAD refs/heads/main
-(cd "$POOL/.." && cp -r codexfullpool update.sh install.sh .gitignore "$UP/" && mkdir "$UP/claudefullpool" \
+(cd "$POOL/.." && cp -r common codexfullpool update.sh install.sh .gitignore "$UP/" && mkdir "$UP/claudefullpool" \
   && cp -r claudefullpool/claudefullpool claudefullpool/lib claudefullpool/hooks claudefullpool/pool.conf.example "$UP/claudefullpool/")
 git -C "$UP" add -A; git -C "$UP" commit -qm one
 piped() { env SHELL=/bin/bash POOL_REPO="$UP" PATH="$T/bin:/usr/bin:/bin" bash -s "$@" < "$POOL/../install.sh" 2>&1; }     # as "curl … | bash" does it
@@ -831,7 +860,7 @@ eq "… the command claudefullpool" "$(readlink "$HOME/.local/bin/claudefullpool
 eq "… the command codexfullpool" "$(readlink "$HOME/.local/bin/codexfullpool")" "$dir/codexfullpool/codexfullpool"
 check "… with yolo mode on" jq -e '.skipDangerousModePermissionPrompt' "$HOME/.claude/settings.json"
 has "… checked at the end" "$out" "✓ yolo mode: full permission, no questions"
-has "… says how to log in" "$out" "codexfullpool login 1"
+has "… says how to log in" "$out" "codexfullpool login"
 has "… and to open a new terminal" "$out" "Open a new terminal first"
 eq "… which then finds the commands" "$(env -i HOME="$HOME" PATH=/usr/bin:/bin bash -c '. ~/.bashrc; command -v claudefullpool')" "$HOME/.local/bin/claudefullpool"
 sum=$(md5sum "$HOME/.bashrc" "$HOME/.claude/settings.json"); out=$(piped); rc=$?

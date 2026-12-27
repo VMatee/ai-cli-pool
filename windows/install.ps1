@@ -219,8 +219,8 @@ param([string]$Only = "")
         if ($noYolo) { Warn "Yolo mode is not confirmed for $($noYolo -join ' and '). Check it again later with: $($noYolo[0]) doctor" }
         else { Write-Host "Yolo mode is on: the AI runs commands and changes files without asking you." }
         if ($new) {
-            Write-Host "`nLog in each account (a browser page opens):"
-            foreach ($tool in $new) { Write-Host "  $tool login 1`n  $tool login 2" }
+            Write-Host "`nRun login once for each account. A browser page opens."
+            foreach ($tool in $new) { Write-Host "  $tool login`n  $tool accounts" }
         }
         Write-Host "`nStart in your project folder:"
         foreach ($tool in $tools) { Write-Host "  $tool" }

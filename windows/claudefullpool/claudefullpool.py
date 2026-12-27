@@ -17,6 +17,7 @@ from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pool  # noqa: E402
+import accounts  # noqa: E402
 import update  # noqa: E402
 import win  # noqa: E402
 from pool import ACCOUNTS, HERE, Usage, clock, config_file, full_name, short, span, state  # noqa: E402
@@ -35,8 +36,12 @@ LINE = f"{B}{'─' * 60}{N}"
 
 HELP = f"""{B}claudefullpool{N} — Claude Code on several accounts, in yolo mode (full permission, no questions)
 
-{B}Log in{N}   {D}— once for each account{N}
-  claudefullpool login 1          log in account 1   (login 2, login 3, … the same way)
+{B}Accounts{N}
+  claudefullpool login            add an account at the first free number
+  claudefullpool login 1          log in or replace account 1
+  claudefullpool accounts         see emails, move accounts up or down, or log out
+  claudefullpool move 3 up        move account 3 up   (also: move 3 down, move 3 1)
+  claudefullpool logout           choose an account to sign out   (also: logout 2)
 
 {B}Start{N}    {D}— in your project folder{N}
   claudefullpool                  use the account with the most quota left; switch by itself at a limit
@@ -437,6 +442,7 @@ def check_accounts():
         die("No account can be used. Check them with:  claudefullpool doctor")
 
 
+@pool.ORDER.in_use("claudefullpool")
 def run(words):
     script = has_flag(words, "-p", "--print")           # Claude answers once and ends: nobody is there
     if INSIDE and not script:
@@ -467,7 +473,7 @@ def run(words):
         return play(words, script)
     finally:
         forget_run(pool.RUN)
-        win.remove(*(state("claims", f"{name}.{os.getpid()}") for name in ACCOUNTS))
+        win.remove(*(state("claims", f"{pool.ORDER.profile(name)}.{os.getpid()}") for name in ACCOUNTS))
 
 
 def play(words, script):
@@ -586,7 +592,10 @@ def cmd_status():
     running, (best, _) = win.processes(), pool.pick_account()
     say(f"{B}Claude account pool{N}  {D}{datetime.now():%a %H:%M}{N}\n")
     say(f"  {D}{'ACCOUNT':<9} {'5H LEFT':<8} {'5H RESETS':<10} {'WEEK USED':<10} {'WINDOWS':<8} {'UPDATED':<10} STATUS{N}")
-    for name, folder in ACCOUNTS.items():
+    listed = list(pool.listed_accounts())
+    if not listed:
+        say("  No accounts logged in. Run claudefullpool login")
+    for name, folder in listed:
         problem, usage, until = pool.account_problem(name), Usage(name), pool.free_at(name)
         left, week = f"{usage.left()}%", f"{usage.week_used()}%"
         if problem in ("not logged in", "folder missing"):
@@ -624,7 +633,7 @@ def cmd_reset(words):
     if words[0] != "all" and full_name(words[0]) not in ACCOUNTS:
         die(f"Unknown account '{full_name(words[0])}'.")
     for name in ACCOUNTS if words[0] == "all" else [full_name(words[0])]:
-        win.remove(state("limited", name), state("usage", f"{name}.json"))
+        clear_usage(name)
     info("Forgot all limits and quota numbers." if words[0] == "all" else f"Forgot {full_name(words[0])}'s limit and quota numbers.")
     return 0
 
@@ -665,7 +674,10 @@ def cmd_doctor():
     say(f"  {D}hooks last ran: {' · '.join(f'{event} {seen_ago(event)}' for event in events)}{N}")
 
     emails, running = {}, win.processes()
-    for name, folder in ACCOUNTS.items():
+    listed = list(pool.listed_accounts())
+    if not listed:
+        check(False, "No accounts logged in. Run claudefullpool login")
+    for name, folder in listed:
         login = f"run: claudefullpool login {short(name)}"
         say(f"\n{B}{name}{N}  {pretty(folder)}")
         problem = pool.account_problem(name)
@@ -965,7 +977,7 @@ def setup_account(name):
 
 
 def add_line(name, folder):
-    text = win.read_all(pool.ACCOUNTS_FILE) or "# One Claude account per line:   name   config-folder\n# Add one with:  claudefullpool login 2\n"
+    text = win.read_all(pool.ACCOUNTS_FILE) or "# One Claude account per line:   name   config-folder\n# Add one with:  claudefullpool login     See current numbers:  claudefullpool accounts\n"
     win.write_text(pool.ACCOUNTS_FILE, text + ("" if text.endswith("\n") else "\n") + f"{name:<9} {folder}\n")
     pool.reload_accounts()
 
@@ -995,11 +1007,15 @@ def login_email(folder):
     return (read_json(config_file(folder)).get("oauthAccount") or {}).get("emailAddress") or ""
 
 
+def profile_folder(profile):
+    n = accounts.number(profile)
+    return "~/.claude" if n == 1 else f"~/.claude-account{n}" if n else f"~/.claude-{profile}"
+
+
 def new_account(name, folder=""):
     """A new line in accounts.conf, with the same settings as the main account."""
-    if not folder:
-        found = re.fullmatch(r"acct(\d+)", name)
-        folder = "~/.claude" if name == "acct1" else f"~/.claude-account{found[1]}" if found else f"~/.claude-{name}"
+    profile = pool.ORDER.profile(name)
+    folder = folder or profile_folder(profile)
     path = os.path.normpath(os.path.expanduser(folder))
     if other := pool.account_of(path):
         die(f"{pretty(path)} is already used by {other}.")
@@ -1007,7 +1023,7 @@ def new_account(name, folder=""):
     main = os.path.join(pool.shared_home, "settings.json")
     if not os.path.exists(os.path.join(path, "settings.json")) and os.path.exists(main):
         shutil.copyfile(main, os.path.join(path, "settings.json"))
-    add_line(name, folder)
+    add_line(profile, folder)
     setup_account(name)
 
 
@@ -1018,14 +1034,35 @@ def account_name(words, usage):
     return name
 
 
+def clear_usage(name):
+    profile = pool.ORDER.profile(name)
+    win.remove(state("limited", profile), state("usage", f"{profile}.json"))
+
+
+def first_free():
+    n = 1
+    while True:
+        name = f"acct{n}"
+        folder = ACCOUNTS.get(name) or os.path.expanduser(profile_folder(pool.ORDER.profile(name)))
+        if (name in ACCOUNTS or not pool.account_of(folder)) and not os.path.exists(os.path.join(folder, ".credentials.json")):
+            config = read_json(config_file(folder))
+            if not config.get("oauthAccount") and not config.get("primaryApiKey"):
+                return name
+        n += 1
+
+
 def cmd_login(words):
-    """account [options of "claude auth login", e.g. --email you@example.com]"""
-    name = account_name(words, "Which account? For example:  claudefullpool login 1")
-    again = f"claudefullpool login {short(name)}"
-    need_terminal(f"login {short(name)}")
+    """[account] [options of "claude auth login", e.g. --email you@example.com]"""
+    need_terminal("login")
     need_claude()
     if not ACCOUNTS:
         cmd_setup()
+    if not words or words[0].startswith("-"):
+        words = [first_free(), *words]
+    name = account_name(words, "Usage: claudefullpool login [NUMBER]")
+    if re.fullmatch(r"acct0[0-9]*", name):
+        die("Usage: claudefullpool login [NUMBER]")
+    again = f"claudefullpool login {short(name)}"
     if name not in ACCOUNTS:
         new_account(name)
     folder = ACCOUNTS[name]
@@ -1052,9 +1089,9 @@ def cmd_login(words):
 
     new = login_email(folder)
     if pool.limited(name)[1] == "login" or (new and new != old):
-        win.remove(state("limited", name))
+        win.remove(state("limited", pool.ORDER.profile(name)))
     if new and new != old:
-        win.remove(state("usage", f"{name}.json"))      # those numbers were the old login's
+        clear_usage(name)                           # those numbers were the old login's
     pool.log(f"LOGIN  {name} logged in")
     say()
     info(f"{name} is logged in as {B}{new or '?'}{N}")
@@ -1069,6 +1106,24 @@ def cmd_login(words):
     else:
         warn(f"{name}: {problem}")
     return 0
+
+
+def cmd_accounts(words):
+    def logout(name):
+        need_claude()
+        folder = ACCOUNTS[name]
+        if pool.open_windows(folder):
+            die(f"Close the Claude windows on {name} first (/exit).")
+        clean_env()
+        if claude_as(folder, "auth", "logout", stdin=subprocess.DEVNULL) or pool.account_problem(name) != "not logged in":
+            return False
+        clear_usage(name)
+        pool.log(f"LOGOUT {name} logged out")
+        return True
+
+    rows = [accounts.Account(name, login_email(folder), pool.is_default(folder)) for name, folder in ACCOUNTS.items()
+            if pool.account_problem(name) not in ("folder missing", "not logged in")]
+    return accounts.manage("claudefullpool", words, pool.ORDER, rows, live_runs, logout)
 
 
 def cmd_add(words):
@@ -1103,7 +1158,7 @@ def cmd_uninstall():
 
 # ============================== main ==============================
 
-QUIET = ("status", "s", "--status", "switch", "add", "login", "reset", "log", "logs", "setup", "doctor", "uninstall",
+QUIET = ("status", "s", "--status", "switch", "add", "login", "logout", "accounts", "move", "reset", "log", "logs", "setup", "doctor", "uninstall",
          "help", "-h", "--help", "statusline")      # these don't start Claude
 
 
@@ -1142,8 +1197,8 @@ def main(words):
         elif words[0] not in ("auto", "switchon", "switch-on"):
             if Chosen.group or not is_group(words[0]):
                 break
-            if words[1:2] == ["login"]:             # "claudefullpool 1 login"
-                words = ["login", words[0], *words[2:]]
+            if len(words) > 1 and words[1] in ("login", "logout"):
+                words = [words[1], words[0], *words[2:]]
                 break
             set_group(words[0])
         words = words[1:]
@@ -1163,7 +1218,13 @@ def main(words):
     commands = {"status": cmd_status, "s": cmd_status, "--status": cmd_status, "setup": cmd_setup, "doctor": cmd_doctor, "uninstall": cmd_uninstall}
     if word in commands:
         return commands[word]()
-    commands = {"switch": cmd_switch, "login": cmd_login, "add": cmd_add, "reset": cmd_reset, "log": cmd_log, "logs": cmd_log}
+    if word in ("login", "add", "logout", "accounts", "move"):
+        with pool.ORDER.editing():
+            pool.reload_accounts()
+            if word in ("login", "add"):
+                return cmd_login(rest) if word == "login" else cmd_add(rest)
+            return cmd_accounts(words)
+    commands = {"switch": cmd_switch, "reset": cmd_reset, "log": cmd_log, "logs": cmd_log}
     if word in commands:
         return commands[word](rest)
     return run(rest if word == "--" else words)

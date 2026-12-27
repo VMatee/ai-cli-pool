@@ -25,6 +25,8 @@ from pathlib import Path
 from typing import NamedTuple, Optional
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent.parent / "common"))
+import accounts  # noqa: E402
 sys.path[:0] = [str(HERE.parent / "common"), str(HERE / "vendor" / "websockets-15.0.1-py3-none-any.whl")]
 import update  # noqa: E402
 import win  # noqa: E402
@@ -44,6 +46,9 @@ HOME = Path.home()
 POOL_HOME = HOME / ".codexfullpool"      # Codex keeps the pool's conversations here
 OWN = POOL_HOME / "pool"                 # our own files: event log and running sessions
 RUNS, LOG = OWN / "runs", OWN / "pool.log"
+ORDER = accounts.Order(OWN)
+DEFAULT_HOME = HOME / ".codex"          # settings and terminal stay here even if its number changes
+FILE_STORE = ["-c", 'cli_auth_credentials_store="file"']
 
 YOLO = ["--dangerously-bypass-approvals-and-sandbox"]
 YOLO_CONFIG = ["-c", 'approval_policy="never"', "-c", 'sandbox_mode="danger-full-access"']
@@ -63,8 +68,12 @@ OK, BAD, WRN = f"{GRN}{win.TICK}{N}", f"{RED}{win.CROSS}{N}", f"{YEL}!{N}"
 
 HELP = f"""{B}codexfullpool{N} — Codex on several ChatGPT accounts, in yolo mode (full permission, no questions)
 
-{B}Log in{N}   {D}— once for each account{N}
-  codexfullpool login 1          log in account 1   (login 2, login 3, … the same way)
+{B}Accounts{N}
+  codexfullpool login            add an account at the first free number
+  codexfullpool login 1          log in or replace account 1
+  codexfullpool accounts         see emails, move accounts up or down, or log out
+  codexfullpool move 3 up        move account 3 up   (also: move 3 down, move 3 1)
+  codexfullpool logout           choose an account to sign out   (also: logout 2)
 
 {B}Start{N}    {D}— in your project folder{N}
   codexfullpool                  use the account with the most quota left; switch by itself at a limit
@@ -141,7 +150,8 @@ def log(event):
 # ============================== accounts ==============================
 
 def home_of(n):
-    return HOME / (".codex" if n == 1 else f".codex-account{n}")
+    profile = accounts.number(ORDER.profile(acct(n)))
+    return DEFAULT_HOME if profile == 1 else HOME / f".codex-account{profile}"
 
 
 def acct(n):
@@ -149,13 +159,19 @@ def acct(n):
 
 
 def known_accounts():
-    """Account 1, and every ~/.codex-account<N> folder on this PC."""
+    """Current numbers of ~/.codex and every ~/.codex-account<N> folder on this PC."""
     found = {1}
     for path in HOME.glob(".codex-account*"):
         match = re.fullmatch(r"\.codex-account([1-9]\d*)", path.name)
         if match and int(match[1]) > 1 and path.is_dir():
             found.add(int(match[1]))
-    return sorted(found)
+    return sorted(accounts.number(ORDER.name(acct(n))) for n in found)
+
+
+def listed_accounts():
+    """Keep signed-out folders for history and later login, without reporting them as broken."""
+    numbers = [n for n in known_accounts() if ORDER.profile(acct(n)) not in ORDER.out or (home_of(n) / "auth.json").exists()]
+    return numbers or [1]
 
 
 class Login(NamedTuple):
@@ -890,7 +906,7 @@ class Session:
     # ---- start and stop ----
 
     async def play(self, codex_home, command, cwd):
-        for folder in (POOL_HOME, home_of(1)):
+        for folder in (POOL_HOME, DEFAULT_HOME):
             folder.mkdir(exist_ok=True)
         share_config()
         with tempfile.TemporaryDirectory(prefix="codexfullpool-", ignore_cleanup_errors=True) as temp:
@@ -934,7 +950,7 @@ class Session:
                             screen = await asyncio.create_subprocess_exec(
                                 CODEX, "--remote", f"ws://127.0.0.1:{front.sockets[0].getsockname()[1]}",
                                 "--remote-auth-token-env", "CODEXFULLPOOL_KEY", *QUIET, *command, cwd=cwd,
-                                env={**clean_env(home_of(1)), "CODEXFULLPOOL_KEY": self.key})
+                                env={**clean_env(DEFAULT_HOME), "CODEXFULLPOOL_KEY": self.key})
                             try:
                                 return await screen.wait()
                             finally:
@@ -949,10 +965,10 @@ class Session:
 
 
 def share_config():
-    """Account 1 and the pool have the same config.toml. (On Linux it is a link. Windows allows that only to administrators.)
+    """Plain Codex and the pool have the same config.toml. (On Linux it is a link. Windows allows that only to administrators.)
 
-    What was changed since the last time wins; if both were changed, account 1."""
-    main, pools, last = home_of(1) / "config.toml", POOL_HOME / "config.toml", OWN / "config.toml"
+    What was changed since the last time wins; if both were changed, plain Codex."""
+    main, pools, last = DEFAULT_HOME / "config.toml", POOL_HOME / "config.toml", OWN / "config.toml"
     here, there, before = (win.read_text(path, None) for path in (main, pools, last))
     if there is not None and before is None:
         return                                      # the user made one only for the pool
@@ -1077,7 +1093,7 @@ def live_runs():
 
 
 async def cmd_status():
-    numbers = known_accounts()
+    numbers = listed_accounts()
     logins = {n: read_login(n) for n in numbers}
     usable = usable_logins(numbers, tell=False)
     quotas = await read_quotas([n for n in numbers if logins[n]])
@@ -1142,6 +1158,23 @@ async def cmd_switch(args):
     die("The session did not answer. Try again.")
 
 
+def cmd_accounts(args):
+    def logout(name):
+        n = accounts.number(name)
+        if not CODEX:
+            die("Codex is not installed.")
+        code = subprocess.call([CODEX, *FILE_STORE, "logout"], env=clean_env(home_of(n)), stdin=subprocess.DEVNULL)
+        if code or read_login(n):
+            return False
+        log(f"LOGOUT {name} logged out")
+        return True
+
+    with ORDER.editing():
+        rows = [accounts.Account(acct(n), login.email, home_of(n) == DEFAULT_HOME)
+                for n in known_accounts() if (login := read_login(n))]
+        return accounts.manage("codexfullpool", args, ORDER, rows, live_runs, logout)
+
+
 def cmd_login(n, args):
     if not CODEX:
         die(f"Codex is not installed. Install everything with:\n  {INSTALL}")
@@ -1149,9 +1182,8 @@ def cmd_login(n, args):
     codex_home.mkdir(exist_ok=True)
     if not (codex_home / "config.toml").exists():
         shutil.copyfile(HERE / "config" / "config.toml", codex_home / "config.toml")
-    store = ["-c", 'cli_auth_credentials_store="file"']     # so that the pool can read it
     if args[:1] == ["status"]:
-        return subprocess.call([CODEX, *store, "login", "status"], env=clean_env(codex_home))
+        return subprocess.call([CODEX, *FILE_STORE, "login", "status"], env=clean_env(codex_home))
     old = read_login(n)
     say(f"\n{B}Log in {acct(n)}{N}  {D}{pretty(codex_home)}{N}")
     if old:
@@ -1160,7 +1192,7 @@ def cmd_login(n, args):
     say(f"{D}Tip: if the browser is signed in to another ChatGPT account, open the link in a private window.")
     say(f"No browser on this PC? Press Ctrl+C and run: codexfullpool login {n} --device-auth{N}\n")
     try:
-        code = subprocess.call([CODEX, *store, "login", *args], env=clean_env(codex_home))
+        code = subprocess.call([CODEX, *FILE_STORE, "login", *args], env=clean_env(codex_home))
     except KeyboardInterrupt:
         code = 130
     login = read_login(n)
@@ -1223,7 +1255,7 @@ async def cmd_doctor():
               "something on this PC forbids it (a managed Codex configuration?)")
     except Exception as error:
         check(False, f"yolo mode could not be checked: {error}")
-    numbers = known_accounts()
+    numbers = listed_accounts()
     usable = usable_logins(numbers, tell=False)
     quotas = await read_quotas([n for n in numbers if read_login(n)])
     for n in numbers:
@@ -1269,7 +1301,7 @@ def numbers_in(word):
 
 
 # These don't start Codex, so they don't look for a new version.
-NO_START = ("login", "status", "s", "--status", "switch", "doctor", "log", "setup", "uninstall", "help", "-h", "--help")
+NO_START = ("login", "logout", "accounts", "move", "status", "s", "--status", "switch", "doctor", "log", "setup", "uninstall", "help", "-h", "--help")
 
 
 def main(args):
@@ -1298,13 +1330,27 @@ def main(args):
     if word in ("help", "-h", "--help"):
         say(HELP)
         return 0
+    if word in ("accounts", "move", "logout"):
+        if only:
+            if len(only) != 1 or word != "logout":
+                die("Use one account number with logout.")
+            args.insert(1, str(only[0]))
+        return cmd_accounts(args)
     if word == "login":
         rest = args[1:]
-        if rest and rest[0].isdecimal() and int(rest[0]) > 0:
-            return cmd_login(int(rest[0]), rest[1:])
-        if only and len(only) == 1:                     # "codexfullpool 1 login"
-            return cmd_login(only[0], rest)
-        die("Which account? For example: codexfullpool login 1")
+        with ORDER.editing():
+            if rest and re.fullmatch("[1-9][0-9]*", rest[0]):
+                return cmd_login(int(rest[0]), rest[1:])
+            if only and len(only) == 1:                 # "codexfullpool 1 login"
+                return cmd_login(only[0], rest)
+            if only or rest and not rest[0].startswith("-"):
+                die("Usage: codexfullpool login [NUMBER] [--device-auth]")
+            if not win.can_ask():
+                die("Run codexfullpool login in a terminal or specify a number, e.g. codexfullpool login 1")
+            n = 1
+            while (home_of(n) / "auth.json").exists():
+                n += 1
+            return cmd_login(n, rest)
     if word in ("status", "s", "--status"):
         return asyncio.run(cmd_status())
     if word == "switch":
@@ -1335,7 +1381,8 @@ def main(args):
             action = rest.pop(0)[2:]
         else:
             action = "id"
-    return asyncio.run(start(options, action, rest))
+    with ORDER.in_use("codexfullpool"):
+        return asyncio.run(start(options, action, rest))
 
 
 if __name__ == "__main__":

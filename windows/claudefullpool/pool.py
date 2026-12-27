@@ -9,7 +9,8 @@ import time
 from datetime import datetime, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(os.path.dirname(HERE), "common"))
+sys.path[:0] = [os.path.join(os.path.dirname(HERE), "common"), os.path.join(os.path.dirname(os.path.dirname(HERE)), "common")]
+import accounts  # noqa: E402
 import win  # noqa: E402
 from win import HOME, read_json, read_text  # noqa: E402
 
@@ -78,14 +79,19 @@ def full_path(path):
     return os.path.normcase(os.path.realpath(os.path.expanduser(path)))
 
 
+ORDER = accounts.Order(STATE)
+
+
 def load_accounts():
     """accounts.conf -> {"acct1": its config folder, …}"""
-    accounts = {}
+    folders = {}
     for row in read_text(ACCOUNTS_FILE).splitlines():
         words = row.split(None, 1)
         if len(words) == 2 and not words[0].startswith("#"):
-            accounts[words[0]] = os.path.normpath(os.path.expanduser(words[1].strip()))
-    return accounts
+            folders[ORDER.name(words[0])] = os.path.normpath(os.path.expanduser(words[1].strip()))
+    if ORDER.path.exists():
+        return {key: folders[key] for key in sorted(folders, key=accounts.sort_key)}
+    return folders
 
 
 ACCOUNTS = load_accounts()
@@ -95,6 +101,12 @@ shared_home = os.path.normpath(os.path.expanduser(SHARED_HOME))
 def reload_accounts():
     ACCOUNTS.clear()
     ACCOUNTS.update(load_accounts())
+
+
+def listed_accounts():
+    for name, folder in ACCOUNTS.items():
+        if ORDER.profile(name) not in ORDER.out or os.path.isfile(os.path.join(folder, ".credentials.json")):
+            yield name, folder
 
 
 def account_of(folder):
@@ -144,7 +156,7 @@ def open_windows(folder, running=None):
 
 class Usage:
     def __init__(self, account=None, data=None):
-        data = data or read_json(state("usage", f"{account}.json"))
+        data = data or read_json(state("usage", f"{ORDER.profile(account)}.json"))
         five, week = data.get("five_hour") or {}, data.get("seven_day") or {}
         self.used, self.reset = five.get("used"), five.get("resets_at")
         self.week, self.week_reset = week.get("used"), week.get("resets_at")
@@ -171,7 +183,7 @@ class Usage:
 
 def limited(account):
     """(until when, why) if this account hit its limit ("limit") or its login no longer works ("login"), else (None, "")"""
-    path = state("limited", account)
+    path = state("limited", ORDER.profile(account))
     words = read_text(path).split()
     if not words:
         return None, ""
@@ -182,7 +194,7 @@ def limited(account):
 
 
 def mark_limited(account, until, why):
-    win.write_text(state("limited", account), f"{until} {why}\n")
+    win.write_text(state("limited", ORDER.profile(account)), f"{until} {why}\n")
 
 
 def free_at(account):
@@ -232,7 +244,7 @@ def has_api_key(folder):
 def claims(account):
     """starts in the last 20 seconds, so that two terminals don't take the same account"""
     recent = 0
-    for path in glob.glob(state("claims", f"{account}.*")):
+    for path in glob.glob(state("claims", f"{ORDER.profile(account)}.*")):
         try:
             recent += time.time() - os.path.getmtime(path) < 20
         except OSError:
@@ -248,7 +260,7 @@ def claim(account):
                 win.remove(path)
         except OSError:
             pass
-    open(state("claims", f"{account}.{os.getpid()}"), "w").close()
+    open(state("claims", f"{ORDER.profile(account)}.{os.getpid()}"), "w").close()
 
 
 def pick_account(exclude=None, fast=False):

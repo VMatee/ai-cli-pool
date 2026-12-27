@@ -9,6 +9,7 @@ CONF_FILE="${CLAUDEFULLPOOL_CONF:-$POOL_HOME/pool.conf}"
 
 declare -a ACC_NAMES=() ACC_DIRS=() KEEP=()
 declare -A RUNNING=()
+declare -A PROFILE=() SIGNED_OUT=()
 PICK="" PICK_WAIT_UNTIL="" FREE_AT=""
 U5="" R5="" U7="" R7="" UPD=""
 
@@ -98,16 +99,39 @@ CONTINUE_PROMPT="The last turn was cut off, because the account reached a limit 
 SHARED_HOME=$(norm_path "$SHARED_HOME")
 
 # ---------- accounts ----------
-load_accounts() {         # accounts.conf -> ACC_NAMES / ACC_DIRS
-  ACC_NAMES=() ACC_DIRS=()
+load_accounts() {         # accounts.conf has the permanent profile names, account-order has the current numbers
+  ACC_NAMES=() ACC_DIRS=() PROFILE=() SIGNED_OUT=()
   [ -f "$ACCOUNTS_FILE" ] || return 0
-  local name dir _rest
+  local name dir _rest profile flag order="$STATE_DIR/account-order"
+  local -A display=() folders=()
+  local -a numbered=() named=()
+  if [ -f "$order" ]; then
+    while read -r name profile flag; do
+      if ! [[ "$name" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ && ( -z "$flag" || "$flag" = out ) &&
+              ( "$name" = "$profile" || ( "$name" =~ ^acct[1-9][0-9]*$ && "$profile" =~ ^acct[1-9][0-9]*$ ) ) &&
+              -z "${PROFILE[$name]}" && -z "${display[$profile]}" ]]; then
+        echo "Invalid account order in $order" >&2; exit 1
+      fi
+      PROFILE[$name]=$profile display[$profile]=$name
+      [ "$flag" != out ] || SIGNED_OUT[$name]=1
+    done < "$order" || exit 1
+    for name in "${!PROFILE[@]}"; do
+      [ -n "${display[$name]}" ] || { echo "Invalid account order in $order" >&2; exit 1; }
+    done
+  fi
   while read -r name dir _rest || [ -n "$name" ]; do
     case "$name" in ""|\#*) continue ;; esac
     [ -n "$dir" ] || continue
+    name=${display[$name]:-$name}
+    folders[$name]=$(norm_path "$dir")
     ACC_NAMES+=("$name")
-    ACC_DIRS+=("$(norm_path "$dir")")
+    if [[ "$name" =~ ^acct[1-9][0-9]*$ ]]; then numbered+=("$name"); else named+=("$name"); fi
   done < "$ACCOUNTS_FILE"
+  if [ -f "$order" ] && [ ${#numbered[@]} -gt 0 ]; then
+    mapfile -t ACC_NAMES < <(printf '%s\n' "${numbered[@]}" | sort -V)
+    ACC_NAMES+=("${named[@]}")
+  fi
+  for name in "${ACC_NAMES[@]}"; do ACC_DIRS+=("${folders[$name]}"); done
   return 0
 }
 
@@ -172,7 +196,7 @@ scan_running() {          # RUNNING[<config folder>] = number of Claude processe
 # ---------- quota numbers (saved by the status bar) ----------
 read_usage() {            # account -> U5 R5 U7 R7 UPD (empty when unknown)
   U5="" R5="" U7="" R7="" UPD=""
-  local f="$STATE_DIR/usage/$1.json"
+  local f="$STATE_DIR/usage/${PROFILE[$1]:-$1}.json"
   [ -f "$f" ] || return 0
   IFS='|' read -r U5 R5 U7 R7 UPD < <(jq -r '[.five_hour.used, .five_hour.resets_at, .seven_day.used, .seven_day.resets_at, .updated_at] | map(if . == null then "" else tostring end) | join("|")' "$f" 2>/dev/null)
   return 0
@@ -180,7 +204,7 @@ read_usage() {            # account -> U5 R5 U7 R7 UPD (empty when unknown)
 
 save_usage() {            # account used5 reset5 used7 reset7
   mkdir -p "$STATE_DIR/usage"
-  local f="$STATE_DIR/usage/$1.json"
+  local f="$STATE_DIR/usage/${PROFILE[$1]:-$1}.json"
   jq -n --arg u5 "$2" --arg r5 "$3" --arg u7 "$4" --arg r7 "$5" --argjson t "$EPOCHSECONDS" '
     def num: if . == "" then null else tonumber end;
     {five_hour: {used: ($u5 | num), resets_at: ($r5 | num)},
@@ -213,7 +237,7 @@ usage_block_until() {     # when a full 5-hour or weekly quota frees up (empty i
 }
 
 limited_until() {         # account -> epoch, while it is marked as limited
-  local f="$STATE_DIR/limited/$1" t _r
+  local f="$STATE_DIR/limited/${PROFILE[$1]:-$1}" t _r
   [ -f "$f" ] || return 0
   read -r t _r < "$f"
   if [[ "$t" =~ ^[0-9]+$ ]] && [ "$t" -gt "$EPOCHSECONDS" ]; then printf '%s\n' "$t"; else rm -f "$f"; fi
@@ -221,14 +245,14 @@ limited_until() {         # account -> epoch, while it is marked as limited
 }
 
 limited_reason() {        # account -> limit | login (its login no longer works)
-  local _t r=""
-  [ -f "$STATE_DIR/limited/$1" ] && read -r _t r < "$STATE_DIR/limited/$1"
+  local _t r="" f="$STATE_DIR/limited/${PROFILE[$1]:-$1}"
+  [ -f "$f" ] && read -r _t r < "$f"
   printf '%s\n' "$r"
 }
 
 mark_limited() {          # account until reason: limit | login
   mkdir -p "$STATE_DIR/limited"
-  printf '%s %s\n' "$2" "$3" > "$STATE_DIR/limited/$1"
+  printf '%s %s\n' "$2" "$3" > "$STATE_DIR/limited/${PROFILE[$1]:-$1}"
 }
 
 account_free_at() {       # account -> FREE_AT = when it can be used again (empty = now); also runs read_usage
@@ -273,13 +297,13 @@ account_problem() {       # prints why an account must not be used; prints nothi
 
 # ---------- choosing an account ----------
 recent_claims() {         # starts in the last 20 s, so two terminals don't pile onto one account
-  find "$STATE_DIR/claims" -maxdepth 1 -type f -name "$1.*" -newermt '20 seconds ago' 2>/dev/null | wc -l
+  find "$STATE_DIR/claims" -maxdepth 1 -type f -name "${PROFILE[$1]:-$1}.*" -newermt '20 seconds ago' 2>/dev/null | wc -l
 }
 
 claim_account() {
   mkdir -p "$STATE_DIR/claims"
   find "$STATE_DIR/claims" -maxdepth 1 -type f -mmin +5 -delete 2>/dev/null
-  : > "$STATE_DIR/claims/$1.$$"
+  : > "$STATE_DIR/claims/${PROFILE[$1]:-$1}.$$"
 }
 
 # pick_account [exclude] [fast]

@@ -28,7 +28,7 @@ If all accounts are used up:
 To use another account earlier, log it in and type `codexfullpool switch 3` in a second terminal.
 `switch` also works in the middle of an answer: the work goes on by itself.
 
-An account whose login no longer works is skipped too, until you run `codexfullpool login` for it.
+An account whose login no longer works is skipped too, until you log it in again with its number, such as `codexfullpool login 2`.
 
 ## While Codex is running
 
@@ -49,13 +49,16 @@ codexfullpool continue          # the last one in this folder
 
 ## Accounts
 
-`codexfullpool login 3` makes account 3 if it is new and logs it in. Account 1 is the login of plain
-`codex` (`~/.codex`), the others are in `~/.codex-account2`, `~/.codex-account3`, …
+Use `codexfullpool login` to add an account. To renew or replace an existing login, check the email
+with `codexfullpool accounts list` and specify its number, for example `codexfullpool login 2`.
+If the browser uses another account, open the link in a private window.
 
-**Another login for an account:** `codexfullpool login 1` again. Your conversations stay. If the
-browser is signed in to another ChatGPT account, open the link in a private window.
+Open `codexfullpool accounts` to [reorder accounts](../README.md#3-manage-accounts).
+Use `codexfullpool logout` to pick one to sign out. The remaining accounts are renumbered automatically.
+The profile folders (`~/.codex`, `~/.codex-account2`, …) keep their original names. The row marked
+`[default profile]` shares its login with plain `codex`. The order is in `~/.codexfullpool/pool/account-order`.
 
-**No browser on this PC** (for example over SSH): `codexfullpool login 1 --device-auth`.
+For a PC without a browser, run `codexfullpool login --device-auth`.
 
 **Rules it always keeps:**
 

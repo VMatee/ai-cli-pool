@@ -51,7 +51,7 @@ def statusline(event):
             "updated_at": int(time.time())}
     usage = Usage(data=data)
     if account and (usage.used is not None or usage.week is not None):
-        win.write_json(state("usage", f"{account}.json"), data)
+        win.write_json(state("usage", f"{pool.ORDER.profile(account)}.json"), data)
     effort = (event.get("effort") or {}).get("level")
     if RUN and effort:                                  # the next account goes on with the same effort
         win.write_text(state("runs", f"{RUN}.effort"), effort)

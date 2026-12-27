@@ -48,6 +48,7 @@ class WindowsPC(bench.PC):
         """As install.ps1 does it: the whole folder in AppData, and the command in ~/.local/bin."""
         self.clone = self.home / "AppData/Local/ai-cli-pool"
         self.files = self.clone / "windows" / self.tool
+        shutil.copytree(bench.REPO / "common", self.clone / "common", ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copytree(HERE.parent, self.files.parent, ignore=shutil.ignore_patterns(
             "state", "accounts.conf", "pool.conf", "tests", "python", "__pycache__"))
         self.start = [*PYTHON, str(self.files / f"{self.tool}.py")]

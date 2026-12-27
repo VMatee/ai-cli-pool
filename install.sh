@@ -37,9 +37,8 @@ quietly() {               # run a command; show what it printed only if it fails
 }
 
 install_packages() {      # the commands that are missing on this PC
-  local need=(git curl) pack=() c
+  local need=(git curl python3) pack=() c
   [ "$CLAUDE" = 0 ] || need+=(jq rsync pgrep flock)
-  [ "$CODEX" = 0 ] || need+=(python3)
   for c in "${need[@]}"; do
     have "$c" && continue
     case "$c" in
@@ -62,8 +61,8 @@ install_packages() {      # the commands that are missing on this PC
     else die "these packages are missing: ${pack[*]}. Install them, then run this again."; fi \
       || die "the packages could not be installed (see above)."
   fi
-  [ "$CODEX" = 0 ] || python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' \
-    || die "codexfullpool needs Python 3.9 or newer, this PC has $(python3 --version 2>&1). Without codexfullpool: run this with \"claude\" (see the README)."
+  python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' \
+    || die "The account menu needs Python 3.9 or newer, this PC has $(python3 --version 2>&1)."
   ok "${need[*]}"
 }
 
@@ -192,8 +191,8 @@ main() {
   else warn "Yolo mode is not confirmed for ${no_yolo[*]}, see step 3. Check it again later with: ${no_yolo[0]} doctor"; fi
   [ "$NEW_TERMINAL" = 0 ] || printf '\n%sOpen a new terminal first,%s so that it knows the new commands.\n' "$B" "$N"
   if [ "${#new[@]}" -gt 0 ]; then
-    printf '\nLog in each account (a browser page opens):\n'
-    for t in "${new[@]}"; do printf '  %s login 1\n  %s login 2\n' "$t" "$t"; done
+    printf '\nRun login once for each account. A browser page opens.\n'
+    for t in "${new[@]}"; do printf '  %s login\n  %s accounts\n' "$t" "$t"; done
   fi
   printf '\nStart in your project folder:\n'
   for t in "${tools[@]}"; do printf '  %s\n' "$t"; done

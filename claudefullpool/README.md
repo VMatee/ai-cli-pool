@@ -45,7 +45,7 @@ If all accounts are used up, you see a countdown to the first reset. Then it goe
 To use another account earlier, log it in and type `claudefullpool switch 3` in a second terminal.
 `switch` also works in the middle of an answer: the work goes on by itself.
 
-An account whose login no longer works is skipped too, until you run `claudefullpool login` for it.
+An account whose login no longer works is skipped too, until you log it in again with its number, such as `claudefullpool login 2`.
 
 ## While Claude is running
 
@@ -64,12 +64,17 @@ claudefullpool continue         # the last one in this folder
 
 ## Accounts
 
-`claudefullpool login 3` makes account 3 if it is new, logs it in and sets it up: yolo mode, the
-line at the bottom, automatic switching, your settings from account 1.
+Use `claudefullpool login` to add an account. To renew or replace an existing login, check the email
+with `claudefullpool accounts list` and specify its number, for example `claudefullpool login 2`.
+If the browser uses another account, open the link in a private window.
 
-**Another login for an account:** close its Claude windows, then `claudefullpool login 1`. Your
-conversations and settings stay. If the browser is signed in to another Claude account, open the
-link in a private window.
+Open `claudefullpool accounts` to [reorder accounts](../README.md#3-manage-accounts).
+Use `claudefullpool logout` to pick one to sign out. The remaining accounts are renumbered automatically.
+Named accounts such as `work` keep their names. Close the account's Claude windows before signing out or
+replacing its login. Signing out of the default profile also signs out plain `claude`.
+
+New profiles use the settings from the shared Claude folder. Moving accounts leaves the folders and
+`accounts.conf` intact. The local `state/account-order` file maps your current numbers to the original profiles.
 
 **Rules it always keeps:**
 
@@ -136,5 +141,5 @@ The file `pool.conf` is made at the first setup and explains every line. The mos
 | `tests/run-tests.sh` | tests with a fake Claude: no network, no quota, your accounts are not touched |
 | [`../tests/`](../tests/run.sh) | the same with the real Claude Code |
 
-Needs Linux with bash 5 or newer, `git`, `jq`, `rsync` and Claude Code 2.1.332 or newer. The Windows
+Needs Linux with bash 5 or newer, Python 3.9 or newer for account management, `git`, `jq`, `rsync` and Claude Code 2.1.332 or newer. The Windows
 version has its own folder: see the [Windows guide](../windows/README.md).
