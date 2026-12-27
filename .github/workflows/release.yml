@@ -2,6 +2,8 @@ name: Publish tagged versions
 on:
   push:
     tags: ['v[0-9]+.[0-9]+.[0-9]+', 'v[0-9]+.[0-9]+.[0-9]+-dev.[0-9]+']
+    branches: [develop]
+    paths: [.github/workflows/release.yml]
 permissions:
   contents: write
 jobs:
@@ -19,16 +21,33 @@ jobs:
           set -euo pipefail
           tag="$GITHUB_REF_NAME"
           version=$(cat common/VERSION)
+          if [[ "$GITHUB_REF_TYPE" == branch ]]; then
+            # On a publisher change, repair the latest preview only if GitHub
+            # used the commit title in place of its annotation. Keep manual edits.
+            tag=$(git describe --abbrev=0 --match "v$version-dev.*") || exit 0
+            body=$(gh release view "$tag" --json body,isPrerelease --jq 'select(.isPrerelease) | .body') || exit 0
+            [[ "$body" == "$(git log -1 --format=%s "$tag")" ]] || exit 0
+          fi
           [[ "$tag" == "v$version" || "$tag" == "v$version"-dev.* ]]
+          # A tag-triggered checkout can point the local tag directly at the
+          # commit. Read the published tag object to get the complete notes.
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha)
+          notes="$RUNNER_TEMP/notes.md"
+          gh api "repos/$GITHUB_REPOSITORY/git/tags/$sha" --jq .message > "$notes"
+          test -s "$notes"
           if [[ "$tag" == *-dev.* ]]; then
-            git merge-base --is-ancestor HEAD origin/develop
+            git merge-base --is-ancestor "$tag" origin/develop
+            if [[ "$GITHUB_REF_TYPE" == branch ]]; then
+              gh release edit "$tag" --notes-file "$notes"
+              exit 0
+            fi
             # The first stable tag predates this workflow. Publish its existing annotation once.
             if ! gh release view v1.0.0 >/dev/null 2>&1; then
               git merge-base --is-ancestor v1.0.0 origin/main
               gh release create v1.0.0 --verify-tag --title '1.0.0 (stable)' --notes-from-tag
             fi
-            gh release create "$tag" --verify-tag --prerelease --latest=false --title "$version (develop)" --notes-from-tag
+            gh release create "$tag" --verify-tag --prerelease --latest=false --title "$version (develop)" --notes-file "$notes"
           else
-            git merge-base --is-ancestor HEAD origin/main
-            gh release create "$tag" --verify-tag --title "$version (stable)" --notes-from-tag
+            git merge-base --is-ancestor "$tag" origin/main
+            gh release create "$tag" --verify-tag --title "$version (stable)" --notes-file "$notes"
           fi
