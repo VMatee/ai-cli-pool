@@ -278,6 +278,7 @@ it is updated from GitHub. So a half-finished change here can't break the window
 1. Work on `develop`. Keep `main` stable so existing installations can follow it safely.
 2. Set the release number in `common/VERSION`. Run the tests in throwaway homes.
    - `python3 tests/security.py` checks lock setup, recovery, cooldown and reset safety.
+   - `python3 tests/codex_startup.py` checks account changes during Codex conversation startup.
    - `claudefullpool/tests/run-tests.sh` checks the Linux launcher, updates and installation.
    - `tests/run.sh` exercises both tools with the real programs and local stand-ins for the servers.
    - `windows/tests/run.sh` exercises the Windows code on Linux. Push to `windows-test` for

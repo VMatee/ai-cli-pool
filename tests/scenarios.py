@@ -344,7 +344,9 @@ def switch_while_it_works(pc):
     window = pc.open()
     pc.quota(1, delay=5)
     window.type("long work")
-    window.wait(1)
+    # The input box can appear while Codex is still opening the conversation.
+    pc.check("work reached the server before switching", soon(
+        lambda: (pc.server / "last-request.json").exists() and "long work" in pc.last_request(), 20, window))
     said = pc.run("switch", "2")
     pc.check("switch 2", "from acct1 to acct2" in said, said)
     pc.check("the work goes on by itself", window.see("ANSWER-FROM-acct-"))

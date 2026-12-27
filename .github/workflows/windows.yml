@@ -44,6 +44,8 @@ jobs:
           if ((claudefullpool version) -notmatch 'stable') { throw 'Expected stable again' }
       - name: Manual lock and recovery
         run: python -X utf8 tests/security.py -v
+      - name: Account switching during startup
+        run: python -X utf8 tests/codex_startup.py -v
       - name: The commands work in a new window
         run: |
           claudefullpool doctor

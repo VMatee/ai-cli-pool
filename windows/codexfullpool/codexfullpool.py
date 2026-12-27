@@ -420,6 +420,7 @@ class Link:
         self.screen, self.server = screen, server
         self.models = {}                        # conversation -> the model chosen in it
         self.current = None                     # the conversation on the screen
+        self.opening = {}                       # request ID -> completion of thread startup
 
     async def tell(self, thread, text):
         """A quiet note: Codex counts it in its corner and shows it with F2."""
@@ -474,6 +475,12 @@ class Session:
         if not login:
             raise RuntimeError(f"{acct(n)} is not logged in")
         async with self.changing:
+            # Changing the login mid-start can make Codex reject the new conversation.
+            opening = [future for link in self.links for future in link.opening.values()]
+            if opening:
+                _, pending = await asyncio.wait(opening, timeout=40)
+                if pending:
+                    raise RuntimeError("Codex is still opening a conversation. Try switching again shortly.")
             self.target = n
             await self.rpc.call("account/login/start", {
                 "type": "chatgptAuthTokens", "accessToken": login.token, "chatgptAccountId": login.account_id})
@@ -788,6 +795,8 @@ class Session:
                         log(f"ERROR  {type(task.exception()).__name__}: {task.exception()}")
             finally:
                 self.links.remove(link)
+                for future in link.opening.values():
+                    future.cancel()
                 for task in both:
                     task.cancel()
                 await asyncio.gather(*both, return_exceptions=True)
@@ -800,6 +809,11 @@ class Session:
                 continue
             if method in ("thread/start", "thread/resume", "thread/fork"):      # every conversation gets full permission
                 raw = json.dumps({**msg, "params": {**params, "approvalPolicy": "never", "sandbox": "danger-full-access"}})
+                async with self.changing:
+                    if "id" in msg:
+                        link.opening[msg["id"]] = asyncio.get_running_loop().create_future()
+                    await link.server.send(raw)
+                continue
             elif method == "account/rateLimits/read":
                 raw = json.dumps({**msg, "params": {**params, "supportsLunaReserve": False}})
             elif method == "account/sendAddCreditsNudgeEmail":      # never ask anybody to buy credits
@@ -823,6 +837,10 @@ class Session:
         async for raw in link.server:
             msg = json.loads(raw)
             method, params = msg.get("method"), msg.get("params") or {}
+            if "method" not in msg:
+                opened = link.opening.pop(msg.get("id"), None)
+                if opened is not None:
+                    opened.set_result(None)
             if method == "account/chatgptAuthTokens/refresh":
                 self.background(self.answer_refresh(link.server, msg))
                 continue
