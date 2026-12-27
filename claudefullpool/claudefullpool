@@ -1096,7 +1096,8 @@ cmd_uninstall() {
 main() {
   local name
   case "${1:-}" in        # everything that starts Claude first looks for a new version
-    status|s|--status|switch|add|login|logout|accounts|move|reset|log|logs|setup|doctor|uninstall|help|-h|--help) ;;
+    help|-h|--help) cmd_help; return ;;
+    status|s|--status|switch|add|login|logout|accounts|move|reset|log|logs|setup|doctor|uninstall) ;;
     update) cmd_update; return ;;
     *) self_update "$@" ;;
   esac

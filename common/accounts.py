@@ -192,12 +192,13 @@ def screen():
             termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old)
 
 
-def choose(tool, rows, logout_only):
+def choose(tool, rows, logout_only, generation):
     """Return a proposed order or the account to log out. Edits stay in memory until Enter."""
     numbered = sum(number(row.name) is not None for row in rows)
     draft, i, hint = rows.copy(), 0, ""
     with screen():
         while True:
+            pool_security.check(generation)
             width, height = shutil.get_terminal_size()
             size = max(1, height - 8)
             first = max(0, min(i - size // 2, len(rows) - size))
@@ -261,7 +262,8 @@ def manage(tool, args, order, accounts, busy, logout):
     if not words:
         if not tty:
             raise SystemExit(f"Run {tool} logout in a terminal to choose an account.")
-        action = choose(tool, rows, command == "logout")
+        action = choose(tool, rows, command == "logout", generation)
+        pool_security.check(generation)
         if action is None:
             return 0
     else:

@@ -30,11 +30,17 @@ The commands work in PowerShell, in the old command window (cmd) and in Git Bash
 Needs Windows 10 (version 1809 or newer) or Windows 11, 64-bit, Claude Code 2.1.332 or newer and Codex
 0.179.0 or newer.
 
+The default is stable. See [development builds](../README.md#development-builds) to opt in
+manually and [manual lock](../README.md#manual-lock) to protect both launchers. First lock
+uses your Windows account password and writes a recovery file on your Windows Desktop.
+If OneDrive syncs that folder, move the file to private storage and check synced copies.
+
 ## What is where
 
 | | |
 |---|---|
 | `%LOCALAPPDATA%\ai-cli-pool` | the tools. They are updated from GitHub: don't change files there |
+| `%USERPROFILE%\.ai-cli-pool` | shared manual lock state and password verifiers |
 | `%USERPROFILE%\.local\bin` | the two commands |
 | `%USERPROFILE%\.claude`, `.claude-account2`, … | your Claude accounts |
 | `%USERPROFILE%\.codex`, `.codex-account2`, … | your ChatGPT accounts |

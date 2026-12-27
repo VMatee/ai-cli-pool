@@ -109,6 +109,11 @@ The file `pool.conf` is made at the first setup and explains every line. The mos
 
 ## More commands
 
+Both launchers share the [optional manual lock and recovery key](../README.md#manual-lock).
+Use `claudefullpool lock` to set it up and `claudefullpool unlock` to regain access.
+Use `claudefullpool version` to check the installed [channel](../README.md#development-builds).
+
+
 | | |
 |---|---|
 | `claudefullpool fix 1` | start on account 1 and stay there until its real limit |

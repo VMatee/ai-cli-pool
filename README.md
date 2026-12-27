@@ -16,6 +16,11 @@ Both work the same way and use the same words, on Linux and on Windows.
 
 ## 1. Install
 
+The default installation and automatic updates follow **stable** (`main`). The first stable
+release is [v1.0.0](https://github.com/VMatee/ai-cli-pool/tree/v1.0.0). The manual lock and
+`version` commands start with **1.0.1**. To try them before promotion, see
+[Development builds](#development-builds).
+
 **Linux.** In a terminal, as your normal user (without sudo):
 
 ```bash
@@ -110,7 +115,16 @@ The commands below work with both tools.
 | `logout 2 --yes` | sign out the current number 2 without a prompt. Check the number before using this in a script |
 | `status` | quota of every account |
 | `switch` | move the open conversation to another account now (`switch 2` = to account 2) |
-| `update` | get the latest version now, without a question |
+| `lock` | protect both pools and stop sessions |
+| `lock status` | show whether the pools are locked |
+| `unlock` | unlock both pools with your pool password |
+| `unlock --recover` | set a new password using the saved key |
+| `unlock --owner` | recover with your computer password if you enabled that option |
+| `passwd` | change your pool password |
+| `recovery regenerate` | replace a lost key after verifying your pool password |
+| `resetfactory` | reset pool settings and account mappings with owner confirmation |
+| `version` | show the installed version and channel |
+| `update` | update a stable installation now |
 | `doctor` | check that everything works |
 | `log`, `log 50` | show the last 30 events or choose how many to show |
 | `uninstall` | remove the command; logins and conversations stay |
@@ -157,9 +171,71 @@ Keep the window open and the PC awake. With `1,2` it waits for account 1 or 2 an
 
 Only subscription logins are used, never an API key and never paid extra usage.
 
+## Manual lock
+
+The lock is optional. There is **no automatic lock**. Without a manual lock, long-running jobs and
+quota waits continue normally. One password covers both launchers for the same computer user.
+
+1. Close any older pool windows first. Run `codexfullpool lock` or `claudefullpool lock` in a
+   private terminal. On first use, verify your computer account and enter a new, unique pool
+   password twice. Linux requires a password challenge through `su` for your own user. Windows
+   needs your account password instead of your PIN. Setup stops if verification is unavailable.
+2. Choose whether your computer password alone may recover the pool later. This option defaults
+   to **no**. Enable it only if you alone know that password.
+3. Move **`ai-cli-pool_recovery_key.txt`** from your Desktop to private storage, then confirm.
+   Anyone with this file can set a new pool password. Check any cloud sync or backups of your
+   Desktop. Existing files are kept and new exports get a numbered suffix if necessary.
+   If you cancel, the new file is inactive and the previous settings still apply.
+4. Later, `lock` immediately blocks new work, account access and updates. Sessions in this version
+   stop, including quota waits. This can interrupt a turn. Saved conversations remain available.
+   `help`, `version` and `lock status` still work.
+5. Run either tool with `unlock`, then use `resume` to reopen a conversation. Lock state survives
+   restarts and updates. Both launchers share a 30-second cooldown after 10 failed attempts.
+
+**Forgot the password?** Run `codexfullpool unlock --recover` and enter the key at the hidden
+prompt. You can also use `unlock --owner` if you opted in. Both methods issue a new recovery
+file and invalidate the old key on success. Enter secrets only at the prompts. If you lose
+every recovery method, the pools stay locked. Failed attempts never erase data.
+
+**Reset settings.** Close both tools, unlock and run `claudefullpool resetfactory`. Enter the pool
+password again, verify your computer account and type `RESET FACTORY`. This removes Claude pool
+settings, its account list and quota caches, and both account orders. It keeps the lock setup,
+native profiles, logins, conversation history, logs and projects. Run `claudefullpool setup` to
+rebuild its default list. Re-add custom folders and check `accounts list` before using numbers.
+For Claude quota data alone, use `claudefullpool reset 1` or `claudefullpool reset all`.
+
+**Protection limits.** This guards the pool launchers. It cannot protect against someone controlling
+your operating-system account or editing local files. Native Claude and Codex, old versions
+(including 1.0.0) and already detached jobs operate independently. Use separate computer accounts
+on shared machines. Keep `~/.ai-cli-pool/` private. It contains the lock state and hashed verifiers.
+Deleting the security file can block access even with a recovery key.
+
+## Development builds
+
+Both commands share one installation. Close pool sessions before switching. Use the following
+installer explicitly for development builds and run it again to update them. They skip automatic
+updates and the ordinary `update` command leaves them alone.
+
+**Linux**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/VMatee/ai-cli-pool/develop/install.sh | bash -s -- --develop
+```
+
+**Windows PowerShell**
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/VMatee/ai-cli-pool/develop/windows/install.ps1))) -Develop
+```
+
+Check with `codexfullpool version` or `claudefullpool version`. To return to stable, unlock first
+and use the same installer above with `--stable` on Linux or `-Stable` on Windows in place of the
+last argument. **Version 1.0.0 has no lock.** Close other terminals with old versions before relying
+on the lock. Switching versions keeps local account folders.
+
 ## Updates
 
-Every start of `claudefullpool` or `codexfullpool` first looks for a new version in this repository.
+On stable, every start of `claudefullpool` or `codexfullpool` first looks for a new version in this repository.
 If there is one, it shows what is new and asks:
 
 ```
@@ -187,6 +263,7 @@ Change things only there.
 |---|---|
 | `claudefullpool/` | the program for Claude Code, its [guide](claudefullpool/README.md) and its quick tests |
 | `codexfullpool/` | the program for Codex and its [guide](codexfullpool/README.md) |
+| `common/pool_security.py`, `common/owner.py`, `common/pool_reset.py` | shared lock, computer verification and settings reset |
 | `common/accounts.py` | account numbers and the terminal menu for both tools on both platforms |
 | `common/cli_help.py` | the command reference shown by both launchers on both platforms |
 | `tests/` | the tests of both with the real Claude Code and the real Codex |
@@ -198,19 +275,27 @@ it is updated from GitHub. So a half-finished change here can't break the window
 
 **How to do it**
 
-1. Open the folder and start one of the tools:
-   ```bash
-   cd ~/Desktop/ai-cli-pool
-   git pull
-   claudefullpool
-   ```
-2. Say what you want, for example: *Read README.md first. Then improve … in both tools, run all tests and push.*
-3. Run the tests. They use no quota and don't touch your accounts.
-   - `claudefullpool/tests/run-tests.sh` (half a minute): `claudefullpool`, the updates and the installer.
-   - `tests/run.sh` (about a minute): both tools with the real Claude Code and the real Codex.
-   - `windows/tests/run.sh`: the same for the Windows version, on Linux. GitHub tests it on a real Windows
-     after a push to the branch `windows-test`.
-4. Commit and `git push`. Every PC is offered the new version at its next start.
+1. Work on `develop`. Keep `main` stable so existing installations can follow it safely.
+2. Set the release number in `common/VERSION`. Run the tests in throwaway homes.
+   - `python3 tests/security.py` checks lock setup, recovery, cooldown and reset safety.
+   - `claudefullpool/tests/run-tests.sh` checks the Linux launcher, updates and installation.
+   - `tests/run.sh` exercises both tools with the real programs and local stand-ins for the servers.
+   - `windows/tests/run.sh` exercises the Windows code on Linux. Push to `windows-test` for
+     native Windows checks in GitHub Actions.
+3. Push tested work to `develop`. Publish a preview with an annotated tag such as
+   `v1.0.1-dev.1`. Increment the final number for each preview. The tag workflow creates a
+   GitHub prerelease. It never moves `main`.
+4. After testing and approval, promote the exact tested commit. For example, for the first preview
+   use the commands below from a clean checkout. This makes it available to stable users.
+
+```bash
+git fetch origin --tags
+git switch main
+git pull --ff-only origin main
+git merge --ff-only v1.0.1-dev.1
+git tag -a v1.0.1 -m "1.0.1 stable with manual lock and recovery"
+git push --atomic origin main refs/tags/v1.0.1
+```
 
 **Rules**
 

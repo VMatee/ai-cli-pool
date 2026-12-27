@@ -1191,7 +1191,7 @@ def main(words):
             Chosen.start_arg, Chosen.start_account = words[0], full_name(words[0])
             known_account(Chosen.start_account)
         elif words[0] not in ("auto", "switchon", "switch-on"):
-            if Chosen.group or not is_group(words[0]):
+            if words[0] in pool_security.HELP or Chosen.group or not is_group(words[0]):
                 break
             if len(words) > 1 and words[1] in ("login", "logout"):
                 words = [words[1], words[0], *words[2:]]

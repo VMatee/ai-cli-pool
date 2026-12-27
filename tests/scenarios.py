@@ -5,6 +5,7 @@
 
 RUNSHELL and RUNAGENT in a message tell the stand-in for the server what to answer (see stand_in_*.py).
 """
+import hashlib
 import json
 import os
 import re
@@ -56,8 +57,9 @@ def command_help(pc):
 def prepared_lock(pc):
     folder = pc.home / ".ai-cli-pool"
     folder.mkdir()
+    test_hash = hashlib.pbkdf2_hmac("sha256", b"temporary-test-password", bytes.fromhex("1" * 32), 600_000).hex()
     state = dict(version=1, owner="tester", owner_recovery=False, locked=False, failures=0, until=0,
-                 salt="1" * 32, password="2" * 64, recovery="3" * 64, generation="4" * 32)
+                 salt="1" * 32, password=test_hash, recovery="3" * 64, generation="4" * 32)
     (folder / "security.json").write_text(json.dumps(state))
 
 
@@ -68,11 +70,26 @@ def manual_lock(pc):
     window = pc.open()
     window.type("first")
     pc.check("chat is usable before first lock", window.see("ANSWER-FROM-acct-1"))
+    menu = pc.window("accounts")
+    pc.check("account menu is open", menu.see("move up"))
     pc.check("manual lock succeeds", "pools locked" in pc.run("lock"))
+    menu.key("down")
+    pc.check("old menu cannot edit accounts after lock", menu.ended() and "is locked" in menu.printed())
     pc.check("active pool session closes", soon(lambda: not window.wait(0.2), 20, window))
     pc.check("next start and account details are blocked", all("is locked" in pc.run(*args)
              for args in [(), ("1,2", "resume", "startwith", "2"), ("accounts", "list"), ("status",), ("switch",)]))
     pc.check("help works while locked", "unlock --recover" in pc.run("help"))
+    if pc.program == "claude":
+        with (pc.files / "accounts.conf").open("a") as file:
+            file.write("help ~/.claude-account3\n")
+        pc.check("an account named help cannot turn help into status", "unlock --recover" in pc.run("help", "status"))
+    unlock = pc.window("unlock")
+    pc.check("hidden password prompt", unlock.see("Pool password:"))
+    unlock.send(b"temporary-test-password")
+    unlock.key("enter")
+    pc.check("unlocks without echoing the password", unlock.ended() and "pools unlocked" in unlock.printed()
+             and "temporary-test-password" not in unlock.printed())
+    pc.check("access restored", "user1@example.com" in pc.run("accounts", "list"))
 
 
 @scenario()

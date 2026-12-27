@@ -80,6 +80,11 @@ For a PC without a browser, run `codexfullpool login --device-auth`.
 
 ## More commands
 
+Both launchers share the [optional manual lock and recovery key](../README.md#manual-lock).
+Use `codexfullpool lock` to set it up and `codexfullpool unlock` to regain access.
+Use `codexfullpool version` to check the installed [channel](../README.md#development-builds).
+
+
 | | |
 |---|---|
 | `codexfullpool fix 1` | start on account 1 and stay there until its real limit |
