@@ -4,11 +4,14 @@ Install, login and all commands: see the [first page](../README.md). This page h
 
 ## Switching
 
-| | Automatic | `manual` | `fix 1` |
-|---|---|---|---|
-| Starts on | the account with the most quota left | the same | account 1 |
-| From 95% on, with your next message | moves to an account with more left | stays | stays |
-| At the real limit | moves by itself | asks you | moves by itself |
+| | Automatic | `startwith 4` | `manual` | `fix 1` |
+|---|---|---|---|---|
+| Starts on | the account with the most quota left | account 4 if it has quota | the account with the most quota left | account 1 |
+| From 95% on, with your next message | moves to an account with more left | same as automatic | stays | stays |
+| At the real limit | moves by itself | moves by itself | asks you | moves by itself |
+
+Run `codexfullpool 1,4 startwith 4 resume` to choose a conversation and start it on account 4.
+Only accounts 1 and 4 take part. Add `manual` before `resume` to decide when to switch.
 
 At a limit Codex stays open and only the account behind it changes. You see it in the conversation:
 

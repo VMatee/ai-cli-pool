@@ -410,8 +410,8 @@ section("Words before the command")
 
 
 def chosen(*words):
-    for name, value in (("group", ""), ("fix", ""), ("fix_account", ""), ("accounts", []), ("manual", False)):
-        setattr(tool.Chosen, name, value)
+    tool.Chosen.group = tool.Chosen.start_option = tool.Chosen.start_arg = tool.Chosen.start_account = ""
+    tool.Chosen.accounts, tool.Chosen.manual = [], False
     os.environ.pop("CLAUDEFULLPOOL_ONLY", None)
     got = []
     real, tool.run = tool.run, lambda rest: got.append(rest) or 0
@@ -420,18 +420,21 @@ def chosen(*words):
         text = said(tool.main, list(words))
     finally:
         tool.run = real
-    return got[0] if got else text.strip().splitlines()[-1], tool.Chosen.accounts, tool.Chosen.manual, tool.Chosen.fix_account
+    return got[0] if got else text.strip().splitlines()[-1], tool.Chosen.accounts, tool.Chosen.manual, tool.Chosen.start_account
 
 
 eq("1,2 manual", chosen("1,2", "manual", "hi"), (["hi"], ["acct1", "acct2"], True, ""))
 eq("manual 1", chosen("manual", "1"), ([], ["acct1"], True, ""))
 eq("fix 3 resume <id>", chosen("fix", "3", "resume", "abc"), (["--resume", "abc"], [], False, "acct3"))
+eq("1,2 startwith 2 resume", chosen("1,2", "startwith", "2", "resume"), (["--resume"], ["acct1", "acct2"], False, "acct2"))
+eq("startwith keeps manual", chosen("manual", "startwith", "2", "continue"), (["--continue"], [], True, "acct2"))
+eq("resume hint with startwith", tool.resume_hint(SID), f"claudefullpool startwith 2 manual resume {SID}")
 eq("resume 1,2", chosen("resume", "1,2"), (["--resume"], ["acct1", "acct2"], False, ""))
 eq("continue", chosen("continue"), (["--continue"], [], False, ""))
 eq("a sentence is a message", chosen("fix the login page"), (["fix the login page"], [], False, ""))
 check("an unknown account: says how to log it in", "claudefullpool login 9" in chosen("1,9")[0])
 check("fix outside the group is refused", "acct3 is not one of the accounts 1,2" in chosen("1,2", "fix", "3")[0])
-tool.Chosen.group, tool.Chosen.fix, tool.Chosen.manual = "2,3", "3", True
+chosen("2,3", "fix", "3", "manual")
 eq("'continue later' keeps the group and the mode", tool.resume_hint(SID), f"claudefullpool 2,3 fix 3 manual resume {SID}")
 
 print(f"\n{passed} passed, {failed} failed")

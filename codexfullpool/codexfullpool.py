@@ -76,6 +76,7 @@ HELP = f"""{B}codexfullpool{N} — Codex on several ChatGPT accounts, in yolo mo
 {B}Start{N}    {D}— in your project folder{N}
   codexfullpool                  use the account with the most quota left; switch by itself at a limit
   codexfullpool 1,2              use only accounts 1 and 2
+  codexfullpool 1,4 startwith 4  start on account 4, then switch to 1 at a limit
   codexfullpool 1                use only account 1
   codexfullpool manual           ask me before switching        {D}(also: codexfullpool 1,2 manual){N}
   codexfullpool resume           choose an old conversation     {D}(also: codexfullpool 1,2 resume){N}
@@ -958,7 +959,8 @@ class Session:
 class Options(NamedTuple):
     only: Optional[list]            # account numbers from "codexfullpool 1,2"
     manual: bool
-    fix: Optional[int]              # start on this account and stay until its real limit
+    start_account: Optional[int]    # first choice only, without narrowing the group
+    fixed: bool                     # "fix" also disables switching before the real limit
 
 
 async def account_to_start(allowed, options):
@@ -966,10 +968,16 @@ async def account_to_start(allowed, options):
     first = True
     while True:
         quotas = await read_quotas(allowed)
-        if first and options.fix:
-            if isinstance(quotas[options.fix], Quota) and quotas[options.fix].free_at:
-                info(f"{YEL}{acct(options.fix)} is used up until about {clock(quotas[options.fix].free_at)} — starting it anyway, as you asked.{N}")
-            return options.fix, quotas[options.fix]
+        if first and options.start_account:
+            n = options.start_account
+            quota = quotas[n]
+            if not isinstance(quota, Quota) or not quota.free_at:
+                return n, quota
+            message = f"{acct(n)} is used up until about {clock(quota.free_at)}"
+            if options.fixed:
+                info(f"{YEL}{message} — starting it anyway, as you asked.{N}")
+                return n, quota
+            info(f"{YEL}{message}.{N}")
         best, soonest = best_account(quotas)
         for n, problem in quotas.items() if first else ():
             if not isinstance(problem, Quota):
@@ -999,8 +1007,8 @@ async def account_to_start(allowed, options):
 def words_for(options):
     """The options as the user would type them, for the "continue later" hint."""
     words = [",".join(map(str, options.only))] if options.only else []
-    if options.fix:
-        words += ["fix", str(options.fix)]
+    if options.start_account:
+        words += ["fix" if options.fixed else "startwith", str(options.start_account)]
     if options.manual:
         words.append("manual")
     return " ".join(words)
@@ -1011,12 +1019,12 @@ async def start(options, action, args):
         die("Codex is not installed. Install everything with:\n"
             "  curl -fsSL https://raw.githubusercontent.com/VMatee/ai-cli-pool/main/install.sh | bash")
     known = known_accounts()
-    for n in (options.only or []) + ([options.fix] if options.fix else []):
+    for n in options.only or ([options.start_account] if options.start_account else []):
         if n not in known:
             die(f"{acct(n)} is not set up yet. Log it in with: codexfullpool login {n}")
     allowed = usable_logins(options.only or known, tell=bool(options.only))
-    if options.fix and options.fix not in allowed:
-        die(f"{acct(options.fix)} can't be used. Check it with: codexfullpool doctor")
+    if options.start_account and options.start_account not in allowed:
+        die(f"{acct(options.start_account)} can't be used. Check it with: codexfullpool doctor")
     if not allowed:
         die(f"No account is logged in yet. Log in with: codexfullpool login {(options.only or [1])[0]}")
 
@@ -1038,11 +1046,11 @@ async def start(options, action, args):
     if older(version, TESTED_CODEX[0]):
         info(f"{YEL}Codex {version} is older than codexfullpool was tested with. If something fails, run: codex update{N}")
     n, quota = await account_to_start(allowed, options)
-    mode = "manual" if options.manual else "fixed" if options.fix else "auto"
+    mode = "manual" if options.manual else "fixed" if options.fixed else "auto"
     words = mode + (" · " + "+".join(map(acct, options.only)) if options.only else "")
     left = f" — 5h left {quota.left}%" if isinstance(quota, Quota) else ""
     info(f"Starting Codex on {B}{acct(n)}{N}{left}  {D}[{words}]{N}")
-    session = Session(allowed, options.manual, n, not options.manual and not options.fix and len(allowed) > 1, words)
+    session = Session(allowed, options.manual, n, mode == "auto" and len(allowed) > 1, words)
     log(f"START  {acct(n)}  ({words})  run={session.run}  folder={pretty(cwd or os.getcwd())}")
 
     me, loop = asyncio.current_task(), asyncio.get_running_loop()
@@ -1289,23 +1297,30 @@ def numbers_in(word):
 
 
 def main(args):
-    only = fix = None
-    manual = False
-    while args:                                         # what comes before the command: 1,2 / manual / fix 1
+    only = start_account = None
+    manual = fixed = False
+    while args:                                         # what comes before the command: 1,4 / startwith 4 / manual
         if numbers_in(args[0]) and only is None:
             only = numbers_in(args.pop(0))
         elif args[0] in ("manual", "switchoff"):
             manual = bool(args.pop(0))
         elif args[0] == "auto":
             args.pop(0)
-        elif args[0] == "fix" and len(args) > 1 and args[1].isdecimal():
-            fix, args = int(args[1]), args[2:]
+        elif args[0] == "startwith" or (args[0] == "fix" and len(args) > 1 and args[1].isdecimal()):
+            if start_account:
+                die("Choose a starting account only once.")
+            if len(args) < 2 or not re.fullmatch(r"[1-9][0-9]*", args[1]):
+                die("Choose one account, e.g. codexfullpool 1,4 startwith 4 resume")
+            fixed = args[0] == "fix"
+            start_account, args = int(args[1]), args[2:]
         else:
             break
     word = args[0] if args else ""
-    if fix and only and fix not in only:
-        die(f"{acct(fix)} is not one of the accounts {','.join(map(str, only))}.")
-    options = Options(only, manual, fix)
+    if word == "resume" and not only and len(args) > 1 and "," in args[1] and numbers_in(args[1]):
+        only = numbers_in(args.pop(1))                  # "resume 1,2"
+    if start_account and only and start_account not in only:
+        die(f"{acct(start_account)} is not one of the accounts {','.join(map(str, only))}.")
+    options = Options(only, manual, start_account, fixed)
 
     if word in ("help", "-h", "--help"):
         say(HELP)
@@ -1349,8 +1364,6 @@ def main(args):
         action, rest = "last", args[1:]
     elif word == "resume":
         rest = args[1:]
-        if rest and options.only is None and "," in rest[0] and numbers_in(rest[0]):   # "resume 1,2"
-            options = options._replace(only=numbers_in(rest.pop(0)))
         if not rest:
             action = "choose"
         elif rest[0] in ("--all", "--last"):

@@ -13,7 +13,7 @@ export CLAUDEFULLPOOL_HOME
 
 CLAUDE_BIN="${CLAUDEFULLPOOL_CLAUDE_BIN:-$(command -v claude 2>/dev/null)}"
 MANUAL=0 ASK_CHOICE=""                      # "claudefullpool manual": ask at a limit
-FIX_ARG="" FIX_ACCT=""                      # "claudefullpool fix 1": start on this account, stay until its real limit
+START_ARG="" START_ACCT="" START_OPTION=""  # "startwith 1" or "fix 1" (also disables early switches)
 GROUP_ARG="" GROUP_TXT=""                   # "claudefullpool 1,2": only these accounts
 CLONE="$(dirname "$SELF")/.."               # the clone of https://github.com/VMatee/ai-cli-pool
 INSTALL="curl -fsSL https://raw.githubusercontent.com/VMatee/ai-cli-pool/main/install.sh | bash"
@@ -52,6 +52,7 @@ ${B}Accounts${N}
 ${B}Start${N}    ${D}— in your project folder${N}
   claudefullpool                  use the account with the most quota left; switch by itself at a limit
   claudefullpool 1,2              use only accounts 1 and 2
+  claudefullpool 1,4 startwith 4  start on account 4, then switch to 1 at a limit
   claudefullpool 1                use only account 1
   claudefullpool manual           ask me before switching        ${D}(also: claudefullpool 1,2 manual)${N}
   claudefullpool resume           choose an old conversation     ${D}(also: claudefullpool 1,2 resume)${N}
@@ -366,7 +367,7 @@ set_group() {             # "1,2" -> only acct1 and acct2 take part in this run
 resume_hint() {           # conversation -> the command that opens it again the same way
   local c="claudefullpool"
   [ -n "$GROUP_ARG" ] && c+=" $GROUP_ARG"
-  [ -n "$FIX_ARG" ] && c+=" fix $FIX_ARG"
+  [ -n "$START_ARG" ] && c+=" $START_OPTION $START_ARG"
   [ "$MANUAL" = 1 ] && c+=" manual"
   printf '%s resume %s\n' "$c" "$1"
 }
@@ -438,7 +439,7 @@ check_accounts() {        # stop if none of the chosen accounts can be used; say
 
 cmd_run() {               # claude-args...
   local -a user_args=("$@") args=()
-  local acct="" to="$FIX_ACCT" resume_sid="" reason="" from="" status="" exclude="" message="" rc=0 hf problem folder
+  local acct="" to="$START_ACCT" resume_sid="" reason="" from="" status="" exclude="" message="" rc=0 hf problem folder
 
   if [ -n "${CLAUDECODE:-}" ] && ! has_flag -p "${user_args[@]}" && ! has_flag --print "${user_args[@]}"; then
     die "Start claudefullpool from a normal terminal window, not inside Claude. (Inside Claude you can use:  ! claudefullpool status  /  log  /  switch)"
@@ -463,12 +464,12 @@ cmd_run() {               # claude-args...
   export CLAUDEFULLPOOL_LAUNCHER_PID=$$
   export CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 # else Claude asks "This session belongs to another account" at every switch
   export CLAUDEFULLPOOL_MODE="auto"
-  [ -z "$FIX_ACCT" ] || CLAUDEFULLPOOL_MODE="fixed"
+  [ "$START_OPTION" != fix ] || CLAUDEFULLPOOL_MODE="fixed"
   [ "$MANUAL" = 0 ] || CLAUDEFULLPOOL_MODE="manual"
   [ -n "$GROUP_TXT" ] && CLAUDEFULLPOOL_MODE+=" · $GROUP_TXT"
   if has_flag -p "${user_args[@]}" || has_flag --print "${user_args[@]}"; then export CLAUDEFULLPOOL_PRINT_MODE=1; fi
   export CLAUDEFULLPOOL_EARLY=""             # 1 = move before the real limit is reached (hooks/prompt.sh)
-  if [ -z "$FIX_ACCT" ] && [ "$MANUAL" = 0 ] && [ -z "${CLAUDEFULLPOOL_PRINT_MODE:-}" ] && [[ "$SWITCH_AT" =~ ^[0-9]+$ ]]; then
+  if [ "$START_OPTION" != fix ] && [ "$MANUAL" = 0 ] && [ -z "${CLAUDEFULLPOOL_PRINT_MODE:-}" ] && [[ "$SWITCH_AT" =~ ^[0-9]+$ ]]; then
     CLAUDEFULLPOOL_EARLY=1
   fi
   trap run_cleanup EXIT
@@ -488,6 +489,10 @@ cmd_run() {               # claude-args...
       problem=$(account_problem "$acct")
       [ -z "$problem" ] || die "$acct can't be used: $problem"
       account_free_at "$acct"
+      if [ -n "$FREE_AT" ] && [ -z "$resume_sid" ] && [ "$START_OPTION" = startwith ]; then
+        warn "$acct is used up until about $(fmt_time "$FREE_AT")."
+        continue                            # choose another account in the group, or stand by
+      fi
       [ -z "$FREE_AT" ] || warn "$acct is used up until about $(fmt_time "$FREE_AT") — starting it anyway, as you asked."
       claim_account "$acct"
     else
@@ -1115,27 +1120,34 @@ main() {
     *) self_update "$@" ;;
   esac
   load_accounts
-  while [ $# -gt 0 ]; do  # what comes before the command: 1,2 / manual / fix 1
+  while [ $# -gt 0 ]; do  # what comes before the command: 1,4 / startwith 4 / manual
     case "$1" in
       manual|switchoff|switch-off|ask) MANUAL=1 ;;
       auto|switchon|switch-on) ;;
-      fix|use) [ -n "${2:-}" ] || die "Which account? For example:  claudefullpool fix 1"
-               FIX_ARG=$2 FIX_ACCT=$(acct_name "$2")
-               known_account "$FIX_ACCT"
-               shift ;;
+      startwith|fix|use)
+         [ -z "$START_ACCT" ] || die "Choose a starting account only once."
+         if [ "$1" = startwith ] && ! [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] && ! account_dir "${2:-}" >/dev/null; then
+           die "Choose one account, e.g. claudefullpool 1,4 startwith 4 resume"
+         fi
+         [ -n "${2:-}" ] || die "Which account? For example:  claudefullpool fix 1"
+         START_OPTION=$1 START_ARG=$2 START_ACCT=$(acct_name "$2")
+         [ "$START_OPTION" != use ] || START_OPTION=fix
+         known_account "$START_ACCT"
+         shift ;;
       *) [ -z "$GROUP_ARG" ] && is_group "$1" || break
          case "${2:-}" in login|logout) set -- "$2" "$1" "${@:3}"; break ;; esac
          set_group "$1" ;;
     esac
     shift
   done
-  [ -z "$FIX_ACCT" ] || in_group "$FIX_ACCT" || die "$FIX_ACCT is not one of the accounts $GROUP_ARG."
+  if [ "${1:-}" = resume ] && [[ "${2:-}" == *,* ]] && [ -z "$GROUP_ARG" ] && is_group "$2"; then
+    set_group "$2"; set -- resume "${@:3}"
+  fi
+  [ -z "$START_ACCT" ] || in_group "$START_ACCT" || die "$START_ACCT is not one of the accounts $GROUP_ARG."
   case "${1:-}" in
     status|s|--status) cmd_status ;;
     switch)         shift; cmd_switch "$@" ;;
-    resume)         shift
-                    if [[ "${1:-}" == *,* ]] && [ -z "$GROUP_ARG" ] && is_group "$1"; then set_group "$1"; shift; fi
-                    cmd_run --resume "$@" ;;                 # no id = Claude's list of conversations
+    resume)         shift; cmd_run --resume "$@" ;;          # no id = Claude's list of conversations
     continue)       shift; cmd_run --continue "$@" ;;
     accounts|move|logout) cmd_accounts "$@" ;;
     login|add|reset) name=$1; shift

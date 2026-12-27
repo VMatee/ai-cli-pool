@@ -46,6 +46,7 @@ HELP = f"""{B}claudefullpool{N} — Claude Code on several accounts, in yolo mod
 {B}Start{N}    {D}— in your project folder{N}
   claudefullpool                  use the account with the most quota left; switch by itself at a limit
   claudefullpool 1,2              use only accounts 1 and 2
+  claudefullpool 1,4 startwith 4  start on account 4, then switch to 1 at a limit
   claudefullpool 1                use only account 1
   claudefullpool manual           ask me before switching        {D}(also: claudefullpool 1,2 manual){N}
   claudefullpool resume           choose an old conversation     {D}(also: claudefullpool 1,2 resume){N}
@@ -68,9 +69,10 @@ Guide: https://github.com/VMatee/ai-cli-pool"""
 
 
 class Chosen:
-    """What was typed before the command: "1,2", "manual", "fix 1"."""
-    group = fix = ""            # as it was typed
-    fix_account = ""            # start on this account, and stay until its real limit
+    """What was typed before the command: "1,4", "startwith 4", "manual"."""
+    group = start_arg = ""      # as it was typed
+    start_account = ""          # first choice only, without narrowing the group
+    start_option = ""           # "fix" also disables switching before the real limit
     accounts = []               # only these
     manual = False              # ask at a limit
 
@@ -320,7 +322,7 @@ def stopped(session):
 
 def resume_hint(session):
     """the command that opens a conversation again in the same way"""
-    words = ["claudefullpool", Chosen.group, f"fix {Chosen.fix}" if Chosen.fix else "", "manual" if Chosen.manual else "", "resume", session]
+    words = ["claudefullpool", Chosen.group, Chosen.start_option, Chosen.start_arg, "manual" if Chosen.manual else "", "resume", session]
     return " ".join(filter(None, words))
 
 
@@ -457,7 +459,7 @@ def run(words):
         warn("Some accounts are missing the claudefullpool hooks — run: claudefullpool setup")
 
     pool.RUN = f"{datetime.now():%Y%m%d-%H%M%S}-{os.getpid()}"
-    mode = "manual" if Chosen.manual else "fixed" if Chosen.fix else "auto"
+    mode = "manual" if Chosen.manual else "fixed" if Chosen.start_option == "fix" else "auto"
     early = mode == "auto" and not script and pool.SWITCH_AT.isdecimal()       # move before the real limit is reached (hook.py)
     os.environ.update(CLAUDEFULLPOOL_RUN_ID=pool.RUN, CLAUDEFULLPOOL_EARLY="1" if early else "",
                       CLAUDEFULLPOOL_MODE=mode + (" · " + "+".join(Chosen.accounts) if Chosen.accounts else ""),
@@ -479,7 +481,7 @@ def run(words):
 def play(words, script):
     """Run Claude, on one account after the other. -> the exit code"""
     handoff = state("handoff", f"{pool.RUN}.json")
-    to, session, exclude, message, account, mode = Chosen.fix_account, "", "", "", "", ""
+    to, session, exclude, message, account, mode = Chosen.start_account, "", "", "", "", ""
     while True:
         # 1) choose the account
         if to:
@@ -487,6 +489,9 @@ def play(words, script):
             if problem := pool.account_problem(account):
                 die(f"{account} can't be used: {problem}")
             if until := pool.free_at(account):
+                if not session and Chosen.start_option == "startwith":
+                    warn(f"{account} is used up until about {clock(until)}.")
+                    continue                    # choose another account in the group, or stand by
                 warn(f"{account} is used up until about {clock(until)} — starting it anyway, as you asked.")
             pool.claim(account)
         else:
@@ -1185,15 +1190,20 @@ def main(words):
         return update.now()
     if first not in QUIET and not INSIDE:           # everything that starts Claude first looks for a new version
         update.at_start(SCRIPT, words, ask=not has_flag(words, "-p", "--print"))
-    while words:                                    # what comes before the command: 1,2 / manual / fix 1
+    while words:                                    # what comes before the command: 1,4 / startwith 4 / manual
         if words[0] in ("manual", "switchoff", "switch-off", "ask"):
             Chosen.manual = True
-        elif words[0] in ("fix", "use"):
+        elif words[0] in ("startwith", "fix", "use"):
+            if Chosen.start_account:
+                die("Choose a starting account only once.")
+            if words[0] == "startwith" and (len(words) < 2 or not re.fullmatch("[1-9][0-9]*", words[1]) and words[1] not in ACCOUNTS):
+                die("Choose one account, e.g. claudefullpool 1,4 startwith 4 resume")
             if len(words) < 2:
                 die("Which account? For example:  claudefullpool fix 1")
+            Chosen.start_option = "startwith" if words[0] == "startwith" else "fix"
             words = words[1:]
-            Chosen.fix, Chosen.fix_account = words[0], full_name(words[0])
-            known_account(Chosen.fix_account)
+            Chosen.start_arg, Chosen.start_account = words[0], full_name(words[0])
+            known_account(Chosen.start_account)
         elif words[0] not in ("auto", "switchon", "switch-on"):
             if Chosen.group or not is_group(words[0]):
                 break
@@ -1202,13 +1212,12 @@ def main(words):
                 break
             set_group(words[0])
         words = words[1:]
-    if Chosen.fix and not pool.in_group(Chosen.fix_account):
-        die(f"{Chosen.fix_account} is not one of the accounts {Chosen.group}.")
     word, rest = (words[0], words[1:]) if words else ("", [])
+    if word == "resume" and rest and "," in rest[0] and not Chosen.group and is_group(rest[0]):
+        set_group(rest.pop(0))
+    if Chosen.start_account and not pool.in_group(Chosen.start_account):
+        die(f"{Chosen.start_account} is not one of the accounts {Chosen.group}.")
     if word == "resume":
-        if rest and "," in rest[0] and not Chosen.group and is_group(rest[0]):
-            set_group(rest[0])
-            rest = rest[1:]
         return run(["--resume", *rest])             # no id = Claude's list of conversations
     if word == "continue":
         return run(["--continue", *rest])

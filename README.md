@@ -88,6 +88,7 @@ Type these after `claudefullpool` or `codexfullpool`:
 |---|---|
 | *(nothing)* | start on the account with the most quota left; switch by itself at a limit |
 | `1,2` | use only accounts 1 and 2 |
+| `1,4 startwith 4` | start on account 4 and switch to account 1 when 4 runs low |
 | `1` | use only account 1 |
 | `manual` | ask me before switching |
 | `resume` | choose an old conversation and go on with it |
@@ -108,6 +109,20 @@ Type these after `claudefullpool` or `codexfullpool`:
 | `help` | this list |
 
 You can combine them: `claudefullpool 1,2 manual`, `codexfullpool 1,2 resume`.
+
+To resume a conversation on account 4 and keep account 1 available, run either command below.
+
+```bash
+codexfullpool 1,4 startwith 4 resume
+claudefullpool 1,4 startwith 4 resume
+```
+
+Choose a conversation from the list. If account 4 is already out of quota, the conversation
+starts on account 1. If both are out, the pool waits for one to reset.
+
+Use `startwith 4` on its own to keep all accounts available. With a list, the starting account
+must be in that list. You can also use `startwith` before `continue`, or leave off `resume`
+to start a new conversation.
 
 While the AI is running, type `status`, `switch` and `log` in a second terminal.
 

@@ -455,6 +455,13 @@ has "group: starts on the best account in the group (acct2), not acct3" "$(call 
 has "group: at the limit it stays in the group (acct1), not acct3" "$(call 2)" "2|DEFAULT|"
 has "the log shows the group" "$(cat "$STATE/pool.log")" "(auto · acct1+acct2)"
 
+reset_world; usage acct1 50; usage acct2 30
+printf 'limit\nquit\n' > "$FAKE_DIR/plan"
+(cd "$WORK" && timeout 60 "$POOL/claudefullpool" 1,2 startwith 1 resume abc-123) > "$T/startwith" 2>&1
+has "startwith: resumes on acct1 even though acct2 has more quota" "$(call 1)" "1|DEFAULT||--dangerously-skip-permissions --resume abc-123"
+has "startwith: switches within the group after a limit" "$(call 2)" "2|$A2||--dangerously-skip-permissions --resume sess-1"
+has "startwith keeps automatic switching" "$(cat "$STATE/pool.log")" "(auto · acct1+acct2)"
+
 reset_world; limit acct1 2; limit acct2 2
 printf 'quit\n' > "$FAKE_DIR/plan"
 (cd "$WORK" && timeout 60 "$POOL/claudefullpool" 1,2) > "$T/out14" 2>&1
