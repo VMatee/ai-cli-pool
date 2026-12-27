@@ -30,6 +30,27 @@ def scenario(accounts=2, only=("claude", "codex")):
 
 # ============================== both tools ==============================
 
+@scenario(accounts=0)
+def command_help(pc):
+    text = pc.run("help")
+    pc.check("help works before login", "in yolo mode" in text, text)
+    pc.check("all help spellings match", pc.run("-h") == pc.run("--help") == text)
+    common = ("1,4", "startwith 4", "auto", "manual", "fix 4", "resume", "resume ID", "continue",
+              "1,4 startwith 4 resume", "1,4 resume startwith 4", "1,4 startwith 4 continue",
+              "login", "login 1", "accounts", "accounts list", "move 3 up", "move 3 down", "move 3 1",
+              "logout", "logout 2", "logout 2 --yes", "status", "switch", "switch 2", "switch SESSION",
+              "switch 2 SESSION", "log", "log 50", "update", "doctor", "uninstall", "help")
+    claude = ("add work [FOLDER]", "reset 1", "reset all", "setup", "login 1 --email EMAIL")
+    codex = ("resume --last", "resume --all", "login --device-auth", "login 1 --device-auth", "login 1 status")
+    commands = {line.strip().split("  ", 1)[0] for line in text.splitlines()}
+    expected = common + (claude if pc.program == "claude" else codex)
+    missing = [args for args in expected if f"{pc.tool} {args}" not in commands]
+    pc.check("help lists the pool commands and both resume orders", not missing, missing)
+    other = codex if pc.program == "claude" else ("reset all", "add work [FOLDER]")
+    pc.check("only shows options for this tool", not any(f"{pc.tool} {args}" in commands for args in other))
+    pc.check("explains waiting and native options", "first reset" in text and f"{pc.program} --help" in text)
+
+
 @scenario()
 def yolo_and_switch(pc):
     window = pc.open()

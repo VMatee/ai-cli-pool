@@ -64,38 +64,6 @@ B, D, RED, GRN, YEL, CYN, N = (("\033[1m", "\033[2m", "\033[31m", "\033[32m", "\
                                if COLOR else ("",) * 7)
 OK, BAD, WRN = f"{GRN}✓{N}", f"{RED}✗{N}", f"{YEL}!{N}"
 
-HELP = f"""{B}codexfullpool{N} — Codex on several ChatGPT accounts, in yolo mode (full permission, no questions)
-
-{B}Accounts{N}
-  codexfullpool login            add an account at the first free number
-  codexfullpool login 1          log in or replace account 1
-  codexfullpool accounts         see emails, move accounts up or down, or log out
-  codexfullpool move 3 up        move account 3 up   (also: move 3 down, move 3 1)
-  codexfullpool logout           choose an account to sign out   (also: logout 2)
-
-{B}Start{N}    {D}— in your project folder{N}
-  codexfullpool                  use the account with the most quota left; switch by itself at a limit
-  codexfullpool 1,2              use only accounts 1 and 2
-  codexfullpool 1,4 startwith 4  start on account 4, then switch to 1 at a limit
-  codexfullpool 1                use only account 1
-  codexfullpool manual           ask me before switching        {D}(also: codexfullpool 1,2 manual){N}
-  codexfullpool resume           choose an old conversation     {D}(also: codexfullpool 1,4 resume startwith 4){N}
-  codexfullpool continue         open the last conversation in this folder
-
-  When all accounts are used up, it stands by until one resets and then continues by itself.
-
-{B}While it runs{N}   {D}— in a second terminal{N}
-  codexfullpool status           quota of every account
-  codexfullpool switch           move the open conversation to another account now   {D}(switch 2 = to account 2){N}
-
-{B}More{N}
-  codexfullpool update           get the latest version now     {D}(at every start it looks for one and asks you){N}
-  codexfullpool doctor           check that everything works
-  codexfullpool log              what happened: starts, limits, switches
-  codexfullpool uninstall        remove the command             {D}(logins and conversations stay){N}
-
-Guide: https://github.com/VMatee/ai-cli-pool"""
-
 
 # ============================== small helpers ==============================
 
@@ -1328,7 +1296,8 @@ def main(args):
     options = Options(only, manual, start_account, fixed)
 
     if word in ("help", "-h", "--help"):
-        say(HELP)
+        from cli_help import help_text
+        say(help_text("codexfullpool", color=COLOR))
         return 0
     if word in ("accounts", "move", "logout"):
         if only:

@@ -82,16 +82,24 @@ In your project folder, type `claudefullpool` or `codexfullpool`. That's all.
 
 ## All commands
 
-Type these after `claudefullpool` or `codexfullpool`:
+Run `codexfullpool help` or `claudefullpool help` for the full list of pool commands,
+examples and aliases on your platform. Both tools also accept `-h` and `--help`.
+Use `codex --help` or `claude --help` for the underlying program's options.
+
+The commands below work with both tools.
 
 | | What it does |
 |---|---|
 | *(nothing)* | start on the account with the most quota left; switch by itself at a limit |
 | `1,2` | use only accounts 1 and 2 |
 | `1,4 startwith 4` | start on account 4 and switch to account 1 when 4 runs low |
+| `startwith 4` | start on account 4 and keep all accounts available |
+| `fix 4` | start on account 4 and wait for the actual limit before switching |
 | `1` | use only account 1 |
+| `auto` | switch automatically (the default) |
 | `manual` | ask me before switching |
 | `resume` | choose an old conversation and go on with it |
+| `resume ID` | open the conversation with the given ID |
 | `continue` | open the last conversation in this folder |
 | `login` | add an account at the first free number |
 | `login 1` | log in account 1, or give it another login |
@@ -104,9 +112,9 @@ Type these after `claudefullpool` or `codexfullpool`:
 | `switch` | move the open conversation to another account now (`switch 2` = to account 2) |
 | `update` | get the latest version now, without a question |
 | `doctor` | check that everything works |
-| `log` | what happened: starts, limits, switches |
+| `log`, `log 50` | show the last 30 events or choose how many to show |
 | `uninstall` | remove the command; logins and conversations stay |
-| `help` | this list |
+| `help` | show all pool commands and examples for your tool |
 
 You can combine them: `claudefullpool 1,2 manual`, `codexfullpool 1,2 resume`.
 
@@ -180,6 +188,7 @@ Change things only there.
 | `claudefullpool/` | the program for Claude Code, its [guide](claudefullpool/README.md) and its quick tests |
 | `codexfullpool/` | the program for Codex and its [guide](codexfullpool/README.md) |
 | `common/accounts.py` | account numbers and the terminal menu for both tools on both platforms |
+| `common/cli_help.py` | the command reference shown by both launchers on both platforms |
 | `tests/` | the tests of both with the real Claude Code and the real Codex |
 | `install.sh`, `update.sh` | the installer and the update of both |
 | `windows/` | the same two tools for Windows, with their own programs, installer and tests: [guide](windows/README.md) |

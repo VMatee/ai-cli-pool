@@ -694,7 +694,7 @@ export GIT_CONFIG_GLOBAL="$T/gitconfig" GIT_CONFIG_NOSYSTEM=1
 git config --file "$T/gitconfig" user.name t; git config --file "$T/gitconfig" user.email t@example.com
 UP="$T/upstream" CL="$T/clone"
 mkdir -p "$UP/claudefullpool"
-cp "$POOL/../update.sh" "$UP/"
+cp -r "$POOL/../common" "$POOL/../update.sh" "$UP/"
 cp -r "$POOL/claudefullpool" "$POOL/lib" "$POOL/hooks" "$POOL/pool.conf.example" "$UP/claudefullpool/"
 printf 'state/\naccounts.conf\npool.conf\n' > "$UP/.gitignore"
 git -C "$UP" init -q; git -C "$UP" symbolic-ref HEAD refs/heads/main

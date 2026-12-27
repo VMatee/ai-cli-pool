@@ -39,40 +39,7 @@ need_terminal() {         # login screens need a real terminal, not Claude's "!"
 short() { printf '%s\n' "${1#acct}"; }      # acct2 -> 2, as the user types it
 
 cmd_help() {
-  cat <<EOF
-${B}claudefullpool${N} — Claude Code on several accounts, in yolo mode (full permission, no questions)
-
-${B}Accounts${N}
-  claudefullpool login            add an account at the first free number
-  claudefullpool login 1          log in or replace account 1
-  claudefullpool accounts         see emails, move accounts up or down, or log out
-  claudefullpool move 3 up        move account 3 up   (also: move 3 down, move 3 1)
-  claudefullpool logout           choose an account to sign out   (also: logout 2)
-
-${B}Start${N}    ${D}— in your project folder${N}
-  claudefullpool                  use the account with the most quota left; switch by itself at a limit
-  claudefullpool 1,2              use only accounts 1 and 2
-  claudefullpool 1,4 startwith 4  start on account 4, then switch to 1 at a limit
-  claudefullpool 1                use only account 1
-  claudefullpool manual           ask me before switching        ${D}(also: claudefullpool 1,2 manual)${N}
-  claudefullpool resume           choose an old conversation     ${D}(also: claudefullpool 1,4 resume startwith 4)${N}
-  claudefullpool continue         open the last conversation in this folder
-
-  When all accounts are used up, it stands by until one resets and then continues by itself.
-
-${B}While it runs${N}   ${D}— in a second terminal, or inside Claude with ! in front${N}
-  claudefullpool status           quota of every account
-  claudefullpool switch           move the open conversation to another account now   ${D}(switch 2 = to account 2)${N}
-
-${B}More${N}
-  claudefullpool update           get the latest version now     ${D}(at every start it looks for one and asks you)${N}
-  claudefullpool doctor           check that everything works
-  claudefullpool log              what happened: starts, limits, switches
-  claudefullpool uninstall        remove the command and hooks   ${D}(logins and conversations stay)${N}
-
-Settings: $(pretty_path "$CONF_FILE")
-Guide: https://github.com/VMatee/ai-cli-pool
-EOF
+  python3 -I "$CLONE/common/cli_help.py" "$(pretty_path "$CONF_FILE")"
 }
 
 # ============================== updates ==============================
