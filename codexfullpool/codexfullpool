@@ -4,6 +4,7 @@ SELF=$(readlink -f "${BASH_SOURCE[0]}")
 DIR=$(dirname "$SELF")
 . "$DIR/../common/guard.sh" || exit 1
 
+only_limits='^setlimitquota (list|reset|[^ ]+ [0-9]+%?)( |$)'         # "setlimitquota" without its menu
 case "${1:-}" in
   login|logout|accounts|move|status|s|--status|switch|doctor|log|uninstall|help|-h|--help) ;;      # these don't start Codex
   update)
@@ -11,7 +12,7 @@ case "${1:-}" in
     [ "$rc" -eq 0 ] && echo "Already the latest version ($(git -C "$DIR" log -1 --format='%h, %cs'))"
     [ "$rc" -ne 1 ]; exit ;;
   *)
-    if [ -z "${POOL_UPDATED:-}" ] && [ -z "${POOL_NO_UPDATE:-}" ] && [ -z "${CODEXFULLPOOL_RUN:-}" ]; then
+    if [[ ! "$*" =~ $only_limits ]] && [ -z "${POOL_UPDATED:-}" ] && [ -z "${POOL_NO_UPDATE:-}" ] && [ -z "${CODEXFULLPOOL_RUN:-}" ]; then
       "$DIR/../update.sh" start
       [ $? -eq 10 ] && POOL_UPDATED=1 exec "$SELF" "$@"
     fi ;;

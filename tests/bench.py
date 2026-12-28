@@ -26,7 +26,7 @@ except ImportError:
 TESTS = Path(__file__).resolve().parent
 REPO = TESTS.parent
 SLOW = 1                                        # how much more time everything gets; the machines of GitHub need it
-KEYS = {"enter": b"\r", "down": b"\x1b[B", "esc": b"\x1b", "shift+tab": b"\x1b[Z"}
+KEYS = {"enter": b"\r", "down": b"\x1b[B", "right": b"\x1b[C", "esc": b"\x1b", "shift+tab": b"\x1b[Z"}
 
 
 def soon(condition, seconds=30, *terminals):
@@ -118,6 +118,17 @@ class Terminal:
         self.wait(0.4)
         if enter:
             self.key("enter")
+            if not soon(lambda: not self.in_box(text), 3, self):
+                self.key("enter")               # a busy PC: Codex can lose a key while it starts
+
+    def in_box(self, text):
+        """Is it still in the input box of Codex?"""
+        lines = [line for line in self.shown().splitlines() if line.startswith("›")]
+        return bool(lines) and text[:12] in lines[-1]
+
+    def hang_up(self):
+        """The X of the window"""
+        os.kill(self.pid, signal.SIGHUP)
 
     def ended(self, seconds=15):
         return soon(lambda: not self.wait(0.1), seconds)

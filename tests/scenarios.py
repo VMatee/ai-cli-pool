@@ -3,7 +3,7 @@
     scenarios.py claude              the names of the scenarios for claudefullpool
     scenarios.py claude standby      play one
 
-RUNSHELL and RUNAGENT in a message tell the stand-in for the server what to answer (see stand_in_*.py).
+RUNSHELL, RUNSTEPS and RUNAGENT in a message tell the stand-in for the server what to answer (see stand_in_*.py).
 """
 import hashlib
 import json
@@ -38,6 +38,7 @@ def command_help(pc):
     pc.check("all help spellings match", pc.run("-h") == pc.run("--help") == text)
     common = ("1,4", "startwith 4", "auto", "manual", "fix 4", "resume", "resume ID", "continue",
               "1,4 startwith 4 resume", "1,4 resume startwith 4", "1,4 startwith 4 continue",
+              "1,2 startwith 1 setlimitquota", "setlimitquota", "setlimitquota list", "setlimitquota 1 5 6", "setlimitquota reset",
               "login", "login 1", "accounts", "accounts list", "move 3 up", "move 3 down", "move 3 1",
               "logout", "logout 2", "logout 2 --yes", "status", "switch", "switch 2", "switch SESSION",
               "switch 2 SESSION", "log", "log 50", "update", "doctor", "uninstall", "help", "version",
@@ -736,6 +737,265 @@ def three_windows(pc):
     pc.check("none from the used up account", pc.requests(1) == 0)
 
 
+# ============================== quota limits: setlimitquota ==============================
+
+def program(pc, name, text):
+    """A small program for the AI to run. In Python, because Bash and PowerShell start it in the same way."""
+    path = pc.home / f"{name}.py"
+    path.write_text(f"import time\nlog = open({str(pc.home / name) + '.txt'!r}, 'a', buffering=1)\n{text}\n")
+    return f"{Path(sys.executable).as_posix()} {path.as_posix()}"
+
+
+def steps(pc, number, who="steps"):
+    """Work of several steps in one turn. Every step is written down, to see that none is lost or done twice."""
+    return f"RUNSTEPS {number}: " + program(pc, who, "time.sleep(0.5)\nprint('done', file=log)")
+
+
+def steps_done(pc, who="steps"):
+    written = pc.home / f"{who}.txt"
+    return written.read_text().count("done") if written.exists() else 0
+
+
+@scenario()
+def own_limit_in_the_middle_of_work(pc):
+    said = pc.run("setlimitquota", "1", "20", "0")
+    pc.check("setlimitquota 1 20 0", "Saved: acct1" in said and "5h 20%" in said, said)
+    window = pc.open("1,2", "startwith", "1")
+    window.type(steps(pc, 14))
+    soon(lambda: steps_done(pc) >= 3, 20, window)
+    pc.quota(1, used=79)
+    seen = steps_done(pc)
+    soon(lambda: steps_done(pc) >= seen + 3, 20, window)
+    pc.check("21% left: stays on acct1", not pc.requests(2, "tool"))
+    pc.quota(1, used=80)
+    pc.check("20% left: the work goes on on acct2", window.see("ANSWER-FROM-acct-2", seconds=40))
+    pc.check("every step was done, and none twice", steps_done(pc) == 14, steps_done(pc))
+    pc.check("acct1 never came to its real limit", pc.requests(1, "limit") == 0)
+    pc.check("the log says why", "acct1 reached the limit you set (5h 20% left)" in pc.log())
+    window.wait(2)
+    before = pc.requests(1), pc.requests(1, "tool")
+    window.type("next")
+    pc.check("the next message stays on acct2", soon(lambda: pc.requests(2) == 2, 20, window))
+    pc.check("and acct1 rests", (pc.requests(1), pc.requests(1, "tool")) == before)
+
+
+@scenario()
+def own_limit_with_the_next_message(pc):
+    window = pc.open("1,2", "startwith", "1")
+    window.type("first")
+    window.see("ANSWER-FROM-acct-1")
+    window.wait(1)
+    pc.quota(1, used=90)
+    window.type("second")
+    soon(lambda: pc.requests(1) == 2, 20, window)
+    pc.run("setlimitquota", "1", "10%", "0%")
+    window.wait(2)
+    pc.check("set while the window is open: it disturbs nobody", window.wait(0.1) and not pc.requests(2))
+    window.type("MESSAGE-THREE")
+    pc.check("the next message goes to acct2", window.see("ANSWER-FROM-acct-2"))
+    pc.check("once, and with the whole conversation", pc.last_request().count("MESSAGE-THREE") == 1 and "second" in pc.last_request())
+    pc.check("acct1 did not get it", pc.requests(1) == 2 and pc.requests(1, "limit") == 0)
+    said = pc.run("status")
+    pc.check("status shows the limit", re.search(r"acct1 .*at your limit until", said) and "swap at 5h 10% left" in said, said)
+
+
+@scenario()
+def own_weekly_limit(pc):
+    pc.run("setlimitquota", "1", "0", "6")
+    window = pc.open("1,2", "startwith", "1")
+    window.type(steps(pc, 8))
+    soon(lambda: steps_done(pc), 20, window)
+    pc.quota(1, week=94, week_reset=90000)
+    pc.check("6% of the week left: the work goes on on acct2", window.see("ANSWER-FROM-acct-2"))
+    pc.check("every step was done, and none twice", steps_done(pc) == 8, steps_done(pc))
+    pc.check("the log says why", "acct1 reached the limit you set (week 6% left)" in pc.log())
+    window.wait(1)
+    pc.leave(window)
+    again = pc.open("1,2", "startwith", "1")
+    pc.check("startwith 1: not before its week is over", pc.starts_on(2, again) and "at the limit you set" in again.printed(), again.printed())
+
+
+@scenario()
+def own_limit_everywhere(pc):
+    pc.run("setlimitquota", "1", "20", "0")
+    pc.run("setlimitquota", "2", "30", "0")
+    window = pc.open()
+    window.type("first")
+    window.see("ANSWER-FROM-acct-1")
+    window.wait(1)
+    pc.quota(1, used=85, reset=9000)
+    window.type("second")
+    soon(lambda: pc.requests(1) == 2, 20, window)
+    window.type("third")
+    soon(lambda: pc.requests(2) == 1, 30, window)
+    window.wait(1)
+    pc.quota(2, used=75, reset=9900)
+    window.type(steps(pc, 5))
+    pc.check("both at their limits: stands by", window.see("at the limit you set. Standing by until", seconds=40))
+    pc.check("and says what to do", window.see("setlimitquota"))
+    done = steps_done(pc)
+    window.wait(3)
+    pc.check("nothing is used in the meantime", steps_done(pc) == done and pc.requests(2, "limit") == 0)
+    said = pc.run("setlimitquota", "reset")
+    pc.check("setlimitquota reset", "back to 0%" in said, said)
+    pc.check("then it goes on by itself, soon", window.see("ANSWER-FROM-acct-2", "ANSWER-FROM-acct-1\n", seconds=45)
+             and soon(lambda: steps_done(pc) == 5, 30, window), steps_done(pc))
+
+
+@scenario()
+def own_limit_and_switch(pc):
+    window = pc.open("2")                               # so its numbers are known: 50% left
+    window.type("hello")
+    window.see("ANSWER-FROM-acct-2")
+    window.wait(1)
+    pc.leave(window)
+    pc.run("setlimitquota", "2", "60", "0")
+    window = pc.open()
+    window.type("first")
+    window.see("ANSWER-FROM-acct-1")
+    window.wait(1)
+    said = pc.run("switch")
+    pc.check("switch does not choose an account at its limit", "at the limit you set" in said, said)
+    said = pc.run("switch", "2")
+    pc.check("switch 2 does what the user says", "from acct1 to acct2" in said, said)
+    soon(lambda: "on acct2 (auto)" in pc.run("status"), 20, window)
+    window.see(*pc.ready)
+    window.wait(3)
+    window.type(steps(pc, 4))
+    pc.check("and it stays there", window.see("ANSWER-FROM-acct-2", seconds=40) and pc.requests(1) == 1)
+    window.wait(1)
+    pc.quota(2, used=100)
+    window.type("next")
+    pc.check("until its quota is finished", soon(lambda: pc.requests(1) == 2, 40, window) and pc.requests(2, "limit") == 1)
+
+
+@scenario()
+def own_limit_does_not_count(pc):
+    pc.run("setlimitquota", "1", "95", "95")
+    for words in (("manual",), ("fix", "1")):
+        window = pc.open(*words)
+        pc.check(f"{words[0]}: says that it does not count here", "do not count" in window.printed(), window.printed())
+        pc.check("… and starts on acct1", pc.starts_on(1, window))
+        before = pc.requests(1)
+        window.type("hello")
+        pc.check("… and stays there", soon(lambda: pc.requests(1) == before + 1, 20, window))
+        pc.leave(window)
+        said = pc.run(*words, "setlimitquota")
+        pc.check(f"{words[0]} setlimitquota: refused, with the reason", "does not go with" in said, said)
+
+
+@scenario(accounts=3)
+def own_limit_menu(pc):
+    menu = pc.window("1,2", "startwith", "1", "setlimitquota")
+    pc.check("the menu opens before the start", menu.see("Quota limits") and menu.see("save and start"))
+    rows = [line.split() for line in menu.shown().splitlines() if "acct" in line]
+    pc.check("both accounts, at 0%", [row[-1] for row in rows] == ["user1@example.com", "user2@example.com"]
+             and all(row.count("0%") + row.count("0%]") == 2 for row in rows), menu.shown())
+    pc.check("at the end: reset", "Reset limits: all accounts back to 0%" in menu.shown())
+    menu.type("5", enter=False)
+    menu.key("right")
+    menu.type("6", enter=False)
+    menu.key("down")
+    menu.type("12", enter=False)
+    pc.check("shows the new numbers", re.search(r"acct1 +5% +6%.*\n.*acct2 +0% +\[ 12%\]", menu.shown()), menu.shown())
+    pc.check("nothing is saved yet", "5H 0%    weekly 0%" in pc.run("setlimitquota", "list"))
+    menu.key("enter")
+    pc.check("Enter: starts", menu.see(*pc.ready))
+    pc.check("… on acct1", pc.starts_on(1, menu))
+    said = pc.run("setlimitquota", "list")
+    pc.check("… and it is saved", re.search(r"acct1 +5H 5% +weekly 6%", said) and re.search(r"acct2 +5H 0% +weekly 12%", said), said)
+    pc.leave(menu)
+
+    menu = pc.window("3", "setlimitquota")
+    pc.check("opened for acct3: the others with a limit are there too", menu.see("acct3") and "acct1" in menu.shown(), menu.shown())
+    for _ in range(3):
+        menu.key("down")
+    menu.key("enter")
+    pc.check("Reset limits: all at 0%", menu.see("All limits are 0% now") and " 5%" not in menu.shown(), menu.shown())
+    menu.type("s", enter=False)
+    pc.check("s: saves without a start", menu.ended() and not pc.starts_on(3, menu), menu.printed())
+    said = pc.run("setlimitquota", "list")
+    pc.check("everything is back to 0%", said.count("5H 0%    weekly 0%") == 3, said)
+
+    pc.run("setlimitquota", "2", "7", "8")
+    menu = pc.window("setlimitquota")
+    menu.see("save and start")
+    menu.type("44", enter=False)
+    menu.type("q", enter=False)
+    pc.check("q: changes and starts nothing", menu.see("Nothing was changed") and menu.ended() and pc.log().count("START ") == 1, menu.printed()[-600:])
+    said = pc.run("setlimitquota", "list")
+    pc.check("… and the old limits stay", re.search(r"acct2 +5H 7% +weekly 8%", said) and "44%" not in said, said)
+    for words in (("resume", "setlimitquota"), ("1,2", "startwith", "1", "continue", "setlimitquota")):
+        menu = pc.window(*words)
+        pc.check(f"{' '.join(words)}: the menu too", menu.see("save and start"), menu.text())
+        menu.type("q", enter=False)
+        menu.ended()
+    for words, answer in ((("9", "5", "6"), "No login for acct9"), (("1", "5"), "for example:"), (("1", "100", "0"), "for example:")):
+        said = pc.run("setlimitquota", *words)
+        pc.check(f"setlimitquota {' '.join(words)}: refused", answer in said, said)
+    pc.run("move", "3", "1")
+    said = pc.run("setlimitquota", "list")
+    pc.check("a limit moves with its account", re.search(r"acct3 +5H 7% +weekly 8% +user2@", said), said)
+
+
+# ============================== running commands go on when the account is changed ==============================
+
+def start_training(pc, window):
+    """A long command that writes down again and again that it is alive"""
+    command = program(pc, "train", "for epoch in range(1, 900):\n    print('epoch', epoch, flush=True)\n    print(epoch, file=log)\n    time.sleep(0.2)")
+    window.type(("RUNBACKGROUND: " if pc.program == "claude" else "RUNSHELL: ") + command)
+    pc.check("a long command runs", soon(lambda: trains(pc), 20, window))
+    window.see("ANSWER-FROM-acct-1")
+    window.wait(1)
+
+
+def talk(request):
+    """The conversation in a request to the AI"""
+    request = json.loads(request)
+    return request.get("messages") or request.get("input")
+
+
+def trains(pc):
+    """Is it still running, and still the same one? Then new epochs come, and every one is there once."""
+    def epochs():
+        log = pc.home / "train.txt"
+        return [int(line) for line in log.read_text().split()] if log.exists() else []
+    before = epochs()
+    time.sleep(1)
+    now = epochs()
+    return len(now) > len(before) and now == list(range(1, len(now) + 1))
+
+
+@scenario()
+def running_command_at_a_limit(pc):
+    window = pc.open()
+    start_training(pc, window)
+    pc.quota(1, used=100)
+    window.type("how is it going?")
+    pc.check("goes on on acct2", window.see("ANSWER-FROM-acct-2", seconds=40))
+    window.wait(2)
+    pc.check("the command was not stopped", trains(pc))
+    told = pc.last_request()
+    pc.check("and the AI knows that it still runs", re.search(r"STILL RUNNING.*process \d+: .*train\.py.*output: .*\.output", told)
+             if pc.program == "claude" else "running" in told, "\n".join(str(message)[-1500:] for message in talk(told)[-4:]))
+
+
+@scenario()
+def running_command_at_an_own_limit(pc):
+    pc.run("setlimitquota", "1", "20", "0")
+    window = pc.open()
+    start_training(pc, window)
+    pc.quota(1, used=85)
+    window.type(steps(pc, 8))
+    pc.check("goes on on acct2", window.see("ANSWER-FROM-acct-2", seconds=40))
+    pc.check("every step was done, and none twice", steps_done(pc) == 8, steps_done(pc))
+    pc.check("the command was not stopped", trains(pc))
+    pc.run("switch", "1")
+    soon(lambda: "on acct1 (auto)" in pc.run("status"), 20, window)
+    window.wait(4)
+    pc.check("also not by a second change", trains(pc))
+
+
 # ============================== only claudefullpool ==============================
 
 @scenario(only="claude")
@@ -797,6 +1057,106 @@ def trust_while_the_other_account_is_open(pc):
 def home_folder(pc):
     window = pc.window(folder=pc.home)
     pc.check("warns in the home folder", window.see("This is your home folder"))
+
+
+def training_on_acct2(pc):
+    """The command was started on acct1 and went on when the account was changed."""
+    window = pc.open("1,2", "startwith", "1")
+    start_training(pc, window)
+    pc.run("switch", "2")
+    pc.check("switched: Claude is told to watch it again", window.see("Your commands are still running"))
+    window.see("ANSWER-FROM-acct-2")
+    pc.check("it still runs", trains(pc))
+    pc.check("nothing ugly is on the screen", "Killed" not in window.printed(), window.printed()[-2000:])
+    window.wait(1)
+    return window
+
+
+@scenario(only="claude")
+def running_command_and_plan_mode(pc):
+    """While a command runs, Claude is closed too hard to save the mode by itself."""
+    window = pc.open("1,2", "startwith", "1")
+    pc.plan_mode(window)
+    start_training(pc, window)
+    window.wait(1)
+    pc.run("switch", "2")
+    window.see("ANSWER-FROM-acct-2")
+    window.wait(2)
+    pc.check("goes on on acct2 in plan mode", trains(pc) and pc.in_plan_mode(window))
+    pc.check("which it knew", "It can't be read" not in window.printed())
+
+
+def new_mode(pc, window):
+    """The user turns on plan mode after the last message. No hook tells it, and Claude must not go on in yolo mode."""
+    pc.plan_mode(window)
+    window.wait(1)
+    pc.run("switch", "2")
+    window.see("ANSWER-FROM-acct-2")
+    window.wait(2)
+    pc.check("goes on on acct2 in plan mode", trains(pc) and pc.in_plan_mode(window))
+
+
+@scenario(only="claude")
+def running_command_and_a_new_mode(pc):
+    window = pc.open("1,2", "startwith", "1")
+    start_training(pc, window)
+    window.wait(1)
+    new_mode(pc, window)
+
+
+@scenario(only="claude")
+def running_command_and_a_new_mode_after_esc(pc):
+    window = pc.open("1,2", "startwith", "1")
+    start_training(pc, window)
+    window.type("RUNSHELL: sleep 60")
+    window.wait(4)
+    window.key("esc")
+    window.wait(1)
+    new_mode(pc, window)
+
+
+@scenario(only="claude")
+def running_command_goes_on_at_the_end(pc):
+    window = training_on_acct2(pc)
+    window.type("/exit")
+    pc.check("/exit: asks about it", window.see("Stop it now? [y/N]") and "train.py" in window.printed())
+    window.key("enter")
+    pc.check("Enter: the window closes, the command goes on", window.ended() and trains(pc))
+    stop = re.search(r"Stop it with: +([\w -]+\w)", window.printed())
+    pc.check("and it says how to stop it", stop, window.printed()[-600:])
+    subprocess.run(stop[1], shell=True, env=pc.env)
+    pc.check("which works", not trains(pc), stop[1])
+
+
+@scenario(only="claude")
+def running_command_ends_at_the_end(pc):
+    window = training_on_acct2(pc)
+    window.type("/exit")
+    window.see("Stop it now? [y/N]")
+    window.type("y")
+    pc.check("y: the window closes, the command ends", window.ended() and not trains(pc))
+
+
+@scenario(only="claude")
+def running_command_and_a_closed_terminal(pc):
+    window = training_on_acct2(pc)
+    window.hang_up()
+    pc.check("it ends too, as always with Claude", window.ended() and soon(lambda: not trains(pc), 10))
+
+
+@scenario(only="claude")
+def own_limit_with_a_sub_agent(pc):
+    """Closing Claude would stop a sub-agent in the middle of its work, so the change waits for it."""
+    pc.run("setlimitquota", "1", "20", "0")
+    window = pc.open()
+    window.type("RUNTOOL Agent " + json.dumps({"description": "helper", "prompt": steps(pc, 9, "agent"),
+                                               "subagent_type": "general-purpose", "run_in_background": True}))
+    soon(lambda: steps_done(pc, "agent"), 20, window)
+    pc.quota(1, used=85)
+    window.type(steps(pc, 16))
+    pc.check("goes on on acct2", window.see("ANSWER-FROM-acct-2"))
+    pc.check("after the sub-agent has done all of its work", steps_done(pc, "agent") == 9, steps_done(pc, "agent"))
+    pc.check("and Claude its own", steps_done(pc) == 16 and 0 < pc.requests(2, "tool") < 12, (steps_done(pc), pc.requests(2, "tool")))
 
 
 # ============================== only codexfullpool ==============================
@@ -903,8 +1263,7 @@ def typed_while_standing_by(pc):
     window.type("work")
     window.see("Standing by until")
     window.type("also this")
-    window.wait(3)
-    pc.check("a message while standing by: goes on standing by", window.text().count("Standing by until") >= 2)
+    pc.check("a message while standing by: goes on standing by", soon(lambda: window.text().count("Standing by until") >= 2, 5, window))
     pc.check("continues", window.see("ANSWER-FROM-acct-1", seconds=40))
     window.wait(4)
     pc.check("only once", pc.requests(1) == 1)

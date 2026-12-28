@@ -14,6 +14,7 @@ acct1 (auto) │ 5h left 89% resets 18:40 │ week 2% used │ next: acct2 100% 
 | `(auto)` | how it switches: `auto`, `manual` or `fixed`; with `1,2` also the accounts: `(auto · acct1+acct2)` |
 | `5h left 89% resets 18:40` | what is left of the 5-hour quota, and when it is full again |
 | `week 2% used` | used of the weekly quota |
+| `swap at 5h 5%, week 6% left` | only if you set it: the [quota limit](../README.md#quota-limits) of this account |
 | `next: acct2 100%` | where the conversation would go next |
 | `Opus 5.6 · ctx 29%` | the model, and how full the conversation is |
 
@@ -23,6 +24,7 @@ acct1 (auto) │ 5h left 89% resets 18:40 │ week 2% used │ next: acct2 100% 
 |---|---|---|---|---|
 | Starts on | the account with the most quota left | account 4 if it has quota | the account with the most quota left | account 1 |
 | From 95% on, with your next message | moves to an account with more left | same as automatic | stays | stays |
+| At your own limit (`setlimitquota`) | moves by itself, also in the middle of the work | same as automatic | does not count | does not count |
 | At the real limit | moves by itself | moves by itself | asks you | moves by itself |
 
 Both `claudefullpool 1,4 startwith 4 resume` and `claudefullpool 1,4 resume startwith 4`
@@ -41,6 +43,11 @@ At a limit Claude closes and opens again on the next account with the same conve
 
 Claude then gets a message to check where the work stands and to go on from there. The model, the
 effort and plan mode stay as you chose them.
+
+Commands that Claude has started keep running, also a training of many hours: see
+[long commands and training](../README.md#long-commands-and-training). While one runs, `claudefullpool` can't
+read a mode that you chose with shift+tab after your last message. Then `switch` starts Claude in plan mode, to be
+safe, and tells you.
 
 Claude Code itself asks "This session belongs to another account" before another account goes on with
 a conversation. `claudefullpool` turns this question off, so a switch never waits for you.
@@ -104,7 +111,7 @@ The file `pool.conf` is made at the first setup and explains every line. The mos
 | Setting | Normal value | What it does |
 |---|---|---|
 | `YOLO` | `1` | `1` = full permission, no questions. `0` = Claude asks. |
-| `SWITCH_AT` | `95` | when this much (%) is used, your next message goes to another account. `off` = only at the real limit. |
+| `SWITCH_AT` | `95` | when this much (%) is used, your next message goes to another account. `off` = only at the real limit. An account with a 5H [quota limit](../README.md#quota-limits) uses that instead. |
 | `SWITCH_COUNTDOWN` | `5` | seconds before an automatic switch |
 
 ## More commands
@@ -139,13 +146,15 @@ Use `claudefullpool version` to check the installed [channel](../README.md#devel
 3. At a limit, Claude runs the hook `hooks/stop-failure.sh`. It notes when the account is free again,
    leaves the id of the conversation, and closes Claude.
 4. `claudefullpool` chooses the next account and starts Claude with `--resume <id>`.
+   A limit that you set is checked by the hook `hooks/tool-batch.sh` after every step, and with your next message.
+   While a command runs, Claude is ended hard, because at a normal end it stops its commands.
 5. `projects/` and `file-history/` of every account are links to `~/.claude`, so the conversation is there.
 
 | File | What it is |
 |---|---|
 | `claudefullpool` | the command |
 | `lib/common.sh` | shared code: choosing accounts, quota numbers, the no-API rule |
-| `hooks/` | the line at the bottom, and what Claude runs at the start, with your message, after an answer and at a limit |
+| `hooks/` | the line at the bottom, and what Claude runs at the start, with your message, after a step, after an answer and at a limit |
 | `accounts.conf`, `pool.conf`, `state/` | your accounts, settings and quota numbers; they stay on your PC |
 | `tests/run-tests.sh` | tests with a fake Claude: no network, no quota, your accounts are not touched |
 | [`../tests/`](../tests/run.sh) | the same with the real Claude Code |

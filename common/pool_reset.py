@@ -7,6 +7,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 import accounts
+import quota_limits
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -45,7 +46,7 @@ def reset(windows):
             order = accounts.Order(state)
             stack.enter_context(order.editing())
             stack.enter_context(order.in_use(tool, exclusive=True))
-            files.append(order.path)
+            files += [order.path, quota_limits.Limits(state).path]
             if folder == claude:
                 for subdir, ending in (("usage", r"\.json"), ("limited", ""), ("claims", r"\.[0-9]+")):
                     cache = state / subdir

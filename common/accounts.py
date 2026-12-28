@@ -147,9 +147,12 @@ class Account(NamedTuple):
     default: bool
 
 
+def shown_email(account):
+    return "".join(c for c in str(account.email) if c.isprintable()) or "(email unavailable)"
+
+
 def label(account, name=None):
-    email = "".join(c for c in str(account.email) if c.isprintable()) or "(email unavailable)"
-    return f"{name or account.name:<10} {email}" + ("  [default profile]" if account.default else "")
+    return f"{name or account.name:<10} {shown_email(account)}" + ("  [default profile]" if account.default else "")
 
 
 def show(tool, rows):
@@ -165,13 +168,13 @@ def key():
         import msvcrt
         ch = msvcrt.getwch()
         if ch in ("\x00", "\xe0"):
-            return {"H": "up", "P": "down"}.get(msvcrt.getwch(), "")
+            return {"H": "up", "P": "down", "K": "left", "M": "right"}.get(msvcrt.getwch(), "")
     else:
         import select
         ch = os.read(sys.stdin.fileno(), 1).decode(errors="replace")
         if ch == "\x1b" and select.select([sys.stdin], [], [], 0.1)[0]:
             if os.read(sys.stdin.fileno(), 1) in (b"[", b"O") and select.select([sys.stdin], [], [], 0.1)[0]:
-                return {b"A": "up", b"B": "down"}.get(os.read(sys.stdin.fileno(), 1), "")
+                return {b"A": "up", b"B": "down", b"C": "right", b"D": "left"}.get(os.read(sys.stdin.fileno(), 1), "")
             return ""
     return ch.lower()
 
@@ -242,6 +245,7 @@ def choose(tool, rows, logout_only, generation):
 
 def manage(tool, args, order, accounts, busy, logout):
     """Only the provider's own logout command signs an account out."""
+    import quota_limits
     generation = pool_security.guard([])
     command, *words = args
     rows = sorted(accounts, key=lambda row: sort_key(row.name))
@@ -312,30 +316,36 @@ def manage(tool, args, order, accounts, busy, logout):
         if leaving:
             if not logout(leaving):
                 raise SystemExit(f"Logout did not finish for {leaving}. Account numbers are unchanged.")
+            quota_limits.Limits(order.path.parent).forget(order.profile(leaving))      # not for the next login there
             print(f"Logged out {leaving}.")
     print("Account numbers saved.")
     show(tool, [row._replace(name=f"acct{i}") if number(row.name) else row for i, row in enumerate(rows, 1)])
     return 0
 
 
-def linux_claude(script, state, *args):
+def linux_run(script, function, *words, **options):
     """Use the same Bash functions, paths and process checks as the launcher and hooks."""
-    def run(function, *words, **options):
-        return subprocess.run(["bash", "-c", '. "$1"; load_accounts; "$2" "${@:3}"', "_", script, function, *words],
-                              stdin=subprocess.DEVNULL, **options)
+    return subprocess.run(["bash", "-c", '. "$1"; load_accounts; "$2" "${@:3}"', "_", script, function, *words],
+                          stdin=subprocess.DEVNULL, **options)
 
+
+def linux_rows(script):
+    """The logged-in Claude accounts"""
+    data = linux_run(script, "account_rows", stdout=subprocess.PIPE, check=True).stdout.decode(errors="replace")
+    fields = iter(data.split("\0"))
+    return [Account(name, email, default == "1") for name, default, email in zip(fields, fields, fields)]
+
+
+def linux_claude(script, state, *args):
     def busy():
-        return run("accounts_busy").returncode != 1
+        return linux_run(script, "accounts_busy").returncode != 1
 
     def logout(name):
-        return run("logout_account", name).returncode == 0
+        return linux_run(script, "logout_account", name).returncode == 0
 
     order = Order(state)
     with order.editing():
-        data = run("account_rows", stdout=subprocess.PIPE, check=True).stdout.decode(errors="replace")
-        fields = iter(data.split("\0"))
-        rows = [Account(name, email, default == "1") for name, default, email in zip(fields, fields, fields)]
-        return manage("claudefullpool", args, order, rows, busy, logout)
+        return manage("claudefullpool", args, order, linux_rows(script), busy, logout)
 
 
 if __name__ == "__main__":

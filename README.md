@@ -18,8 +18,8 @@ Both work the same way and use the same words, on Linux and on Windows.
 
 The default installation and automatic updates follow **stable** (`main`). The first stable
 release is [v1.0.0](https://github.com/VMatee/ai-cli-pool/tree/v1.0.0). The manual lock and
-`version` commands start with **1.0.1**. To try them before promotion, see
-[Development builds](#development-builds).
+`version` commands start with **1.0.1**, [quota limits](#quota-limits) with **1.0.2**. To try a
+version before it is stable, see [Development builds](#development-builds).
 
 **Linux.** In a terminal, as your normal user (without sudo):
 
@@ -115,6 +115,10 @@ The commands below work with both tools.
 | `logout 2 --yes` | sign out the current number 2 without a prompt. Check the number before using this in a script |
 | `status` | quota of every account |
 | `switch` | move the open conversation to another account now (`switch 2` = to account 2) |
+| `1,2 startwith 1 setlimitquota` | set how much quota each account keeps, then start. See [quota limits](#quota-limits) |
+| `setlimitquota 1 5 6` | the same for account 1 without the menu: 5H 5% and weekly 6% |
+| `setlimitquota list` | show the limits |
+| `setlimitquota reset` | put the limits of all accounts back to 0% |
 | `lock` | protect both pools and stop sessions |
 | `lock status` | show whether the pools are locked |
 | `unlock` | unlock both pools with your pool password |
@@ -130,10 +134,10 @@ The commands below work with both tools.
 | `uninstall` | remove the command; logins and conversations stay |
 | `help` | show all pool commands and examples for your tool |
 
-You can combine them: `claudefullpool 1,2 manual`, `codexfullpool 1,2 resume`.
+You can combine them: `claudefullpool 1,2 manual`, `codexfullpool 1,2 resume setlimitquota`.
 
-You can put `startwith 4` before or after `resume`. Both orders start on account 4 and keep
-account 1 available for switching.
+You can put `startwith 4` and `setlimitquota` before or after `resume`. Both orders start on account 4 and
+keep account 1 available for switching.
 
 ```bash
 codexfullpool 1,4 startwith 4 resume
@@ -171,6 +175,61 @@ Keep the window open and the PC awake. With `1,2` it waits for account 1 or 2 an
 
 Only subscription logins are used, never an API key and never paid extra usage.
 
+## Quota limits
+
+Normally an account works until its quota is finished. With `setlimitquota` it swaps earlier, so a part
+of the quota stays unused. Add the word to your usual start:
+
+```bash
+claudefullpool 1,2 startwith 1 setlimitquota
+codexfullpool 1,2 startwith 1 setlimitquota
+```
+
+```
+  claudefullpool  /  Quota limits      1 of 2
+
+  Swap to another account when this much quota is left.
+  0% = use the account until its quota is finished (normal).
+
+                 5H     WEEKLY
+ > acct1      [  5%]      6%     home@example.com
+   acct2         0%       0%     work@example.com
+
+   Reset limits: all accounts back to 0%
+
+  ↑ ↓  account    ← →  5H or weekly    0-9  type a number
+  Enter  save and start    s  save only    q  cancel
+```
+
+Here account 1 works until only 5% of its 5-hour quota **or** 6% of its weekly quota is left. Then
+account 2 goes on with the same conversation by itself, also in the middle of the work.
+
+- The number is the quota that is **left**, not the quota that is used. **0%** is the normal way.
+- **Reset limits** at the end of the list puts all accounts back to 0%.
+- Without the menu: `setlimitquota 1 5 6` (account, 5H, weekly), `setlimitquota list`, `setlimitquota reset`.
+- The limits are saved until you change them. Each tool has its own. A change also counts at once in
+  windows that are open.
+- An account at its limit rests until its quota resets. When every account is used up or at its limit, the
+  pool stands by. To go on sooner, change the limits in another terminal.
+- `switch 1` uses account 1 beyond its limit, because you asked for it.
+- With `manual` and `fix` the limits do not count: they go on until the quota is finished.
+- The quota is known only after each step of the AI. So a little less than your limit can be left.
+
+## Long commands and training
+
+A swap does not stop a command that the AI has started, such as a training of many hours. It keeps
+running and keeps writing its output.
+
+- **Codex** stays open at a swap, so its commands do not notice it.
+- **Claude** closes and opens again. Its commands go on (since 1.0.2, before that they were stopped), and
+  the next account is told what still runs, where the output is and how to wait for it.
+- If you leave `claudefullpool` while such a command still runs, it asks whether to stop it. Enter lets it go on.
+- Closing the terminal window, `lock` or a restart of the PC still ends it. Let a long training save checkpoints.
+
+Two things of Claude can't be taken along. **Monitors** end. Claude is told so, and can start them again.
+A **sub-agent** is part of Claude itself: at a limit that you set, the swap waits until it has finished. At the
+real limit it is cut off, because the account can't go on.
+
 ## Manual lock
 
 The lock is optional. There is **no automatic lock**. Without a manual lock, long-running jobs and
@@ -199,7 +258,7 @@ every recovery method, the pools stay locked. Failed attempts never erase data.
 
 **Reset settings.** Close both tools, unlock and run `claudefullpool resetfactory`. Enter the pool
 password again, verify your computer account and type `RESET FACTORY`. This removes Claude pool
-settings, its account list and quota caches, and both account orders. It keeps the lock setup,
+settings, its account list and quota caches, and the account order and quota limits of both tools. It keeps the lock setup,
 native profiles, logins, conversation history, logs and projects. Run `claudefullpool setup` to
 rebuild its default list. Re-add custom folders and check `accounts list` before using numbers.
 For Claude quota data alone, use `claudefullpool reset 1` or `claudefullpool reset all`.
@@ -265,6 +324,7 @@ Change things only there.
 | `codexfullpool/` | the program for Codex and its [guide](codexfullpool/README.md) |
 | `common/pool_security.py`, `common/owner.py`, `common/pool_reset.py` | shared lock, computer verification and settings reset |
 | `common/accounts.py` | account numbers and the terminal menu for both tools on both platforms |
+| `common/quota_limits.py` | the quota limits and their menu, also for both |
 | `common/cli_help.py` | the command reference shown by both launchers on both platforms |
 | `tests/` | the tests of both with the real Claude Code and the real Codex |
 | `install.sh`, `update.sh` | the installer and the update of both |
@@ -304,7 +364,8 @@ git push --atomic origin main refs/tags/v1.0.1
   only when all tests pass, and never with `--force`.
 - Both tools have the same commands and use the same words. A new feature belongs in both, and in both
   the Linux and the Windows version.
-- Everything goes on by itself. Only `manual` asks, and a start when there is a new version.
+- Everything goes on by itself. Only `manual` asks, a start when there is a new version, and the end of
+  `claudefullpool` when a command still runs.
 - Only subscription logins: never an API key, never paid extra usage.
 - This repository is public. Never commit logins, `accounts.conf`, `pool.conf`, `state/` or anything private.
 - The title of a commit is shown to every user at the update, so write it for them.

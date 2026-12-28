@@ -8,6 +8,7 @@ Install, login and all commands: see the [first page](../README.md). This page h
 |---|---|---|---|---|
 | Starts on | the account with the most quota left | account 4 if it has quota | the account with the most quota left | account 1 |
 | From 95% on, with your next message | moves to an account with more left | same as automatic | stays | stays |
+| At your own limit (`setlimitquota`) | moves by itself, also in the middle of the work | same as automatic | does not count | does not count |
 | At the real limit | moves by itself | moves by itself | asks you | moves by itself |
 
 Both `codexfullpool 1,4 startwith 4 resume` and `codexfullpool 1,4 resume startwith 4`
@@ -22,6 +23,10 @@ At a limit Codex stays open and only the account behind it changes. You see it i
 ```
 
 Codex then gets a message to check where the work stands and to go on from there.
+
+Commands that Codex has started keep running, also a training of many hours. At a
+[limit that you set](../README.md#quota-limits), the account usually changes while a command runs, so the
+work goes on without a break.
 
 If all accounts are used up:
 

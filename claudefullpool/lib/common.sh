@@ -10,8 +10,9 @@ CONF_FILE="${CLAUDEFULLPOOL_CONF:-$POOL_HOME/pool.conf}"
 declare -a ACC_NAMES=() ACC_DIRS=() KEEP=()
 declare -A RUNNING=()
 declare -A PROFILE=() SIGNED_OUT=()
-PICK="" PICK_WAIT_UNTIL="" FREE_AT=""
+PICK="" PICK_WAIT_UNTIL="" PICK_AT_LIMIT="" FREE_AT="" AT_LIMIT=""
 U5="" R5="" U7="" R7="" UPD=""
+L5=0 L7=0                                       # what the user wants to keep of the 5-hour and weekly quota, in %
 
 # ---------- small helpers ----------
 expand_path() {           # "~/x" -> "$HOME/x"
@@ -93,6 +94,7 @@ WAIT_POLL=30
 RESET_MARGIN=60          # seconds added to a reset time, to be safe
 SHARED_HOME="~/.claude"
 SHARED_DIRS="projects file-history"
+WATCH_PROMPT="The account was changed. Your commands are still running. Watch them again, as the note about them says, so that you get a message when they end. Do nothing else until then, if you were only waiting for them."
 CONTINUE_PROMPT="The last turn was cut off, because the account reached a limit or was changed. It can go on now. First check where the work stands (git status, the files you were editing, anything that was running), then continue from where you stopped. If it was already finished, just say so."
 # shellcheck disable=SC1090
 [ -f "$CONF_FILE" ] && . "$CONF_FILE"
@@ -227,10 +229,40 @@ week_used() {
   if [ -z "$U7" ] || { [ -n "$R7" ] && [ "$R7" -le "$EPOCHSECONDS" ]; }; then echo 0; else echo "$U7"; fi
 }
 
-usage_block_until() {     # when a full 5-hour or weekly quota frees up (empty if not full)
+read_limits() {           # account -> L5 L7, set with "claudefullpool setlimitquota" (0 = no limit)
+  # They are read again every time, because they can be changed while Claude is open.
+  # CLAUDEFULLPOOL_LIMITS is empty with "manual" and "fix": there they do not count.
+  # CLAUDEFULLPOOL_NO_LIMIT is the account that the user asked for although it was at its limit.
+  local name five week profile=${PROFILE[$1]:-$1} number='^[0-9]{1,2}$'
+  L5=0 L7=0
+  [ -n "$CLAUDEFULLPOOL_LIMITS" ] && [ "$1" != "$CLAUDEFULLPOOL_NO_LIMIT" ] && [ -f "$STATE_DIR/quota-limits" ] || return 0
+  while read -r name five week; do
+    if [ "$name" = "$profile" ] && [[ "$five" =~ $number && "$week" =~ $number ]]; then L5=$((10#$five)) L7=$((10#$week)); fi
+  done < "$STATE_DIR/quota-limits"
+  return 0
+}
+
+limit_text() {            # "5h 5%, week 6%" (uses the read_limits values; empty if the account has no limit)
+  local text=""
+  [ "$L5" -eq 0 ] || text="5h $L5%"
+  [ "$L7" -eq 0 ] || text+="${text:+, }week $L7%"
+  printf '%s\n' "$text"
+}
+
+has_limit() { [ $((L5 + L7)) -gt 0 ]; }
+
+limit_reached() {         # "5h 4% left": what is down to the limit (uses the values of account_free_at)
+  local text="" week
+  week=$((100 - $(week_used)))
+  [ "$L5" -eq 0 ] || [ "$(five_left)" -gt "$L5" ] || text="5h $(five_left)% left"
+  [ "$L7" -eq 0 ] || [ "$week" -gt "$L7" ] || text+="${text:+, }week $week% left"
+  printf '%s\n' "$text"
+}
+
+usage_block_until() {     # when a full 5-hour or weekly quota frees up (empty if not full). Down to L5 or L7 counts as full.
   local t=""
-  if [ -n "$U7" ] && [ "$U7" -ge 100 ] && [ -n "$R7" ] && [ "$R7" -gt "$EPOCHSECONDS" ]; then t=$R7; fi
-  if [ -n "$U5" ] && [ "$U5" -ge 100 ] && [ -n "$R5" ] && [ "$R5" -gt "$EPOCHSECONDS" ]; then
+  if [ -n "$U7" ] && [ "$U7" -ge $((100 - L7)) ] && [ -n "$R7" ] && [ "$R7" -gt "$EPOCHSECONDS" ]; then t=$R7; fi
+  if [ -n "$U5" ] && [ "$U5" -ge $((100 - L5)) ] && [ -n "$R5" ] && [ "$R5" -gt "$EPOCHSECONDS" ]; then
     if [ -z "$t" ] || [ "$R5" -gt "$t" ]; then t=$R5; fi
   fi
   printf '%s\n' "$t"
@@ -255,11 +287,16 @@ mark_limited() {          # account until reason: limit | login
   printf '%s %s\n' "$2" "$3" > "$STATE_DIR/limited/${PROFILE[$1]:-$1}"
 }
 
-account_free_at() {       # account -> FREE_AT = when it can be used again (empty = now); also runs read_usage
-  local lu bu
+account_free_at() {       # account -> FREE_AT = when it can be used again (empty = now); also runs read_usage and read_limits
+  # AT_LIMIT = 1 if only the user's own limit is in the way: there is still some quota
+  local lu bu full
   lu=$(limited_until "$1")
   read_usage "$1"
+  read_limits "$1"
   bu=$(usage_block_until)
+  full=$(L5=0 L7=0 usage_block_until)
+  AT_LIMIT=""
+  [ -z "$bu" ] || [ -n "$lu$full" ] || AT_LIMIT=1
   if [ -n "$bu" ] && { [ -z "$lu" ] || [ "$bu" -gt "$lu" ]; }; then lu=$bu; fi
   FREE_AT=$lu
 }
@@ -310,11 +347,12 @@ claim_account() {
 #   PICK            = usable account with the most 5-hour quota left
 #                     (ties: fewer Claude sessions running on it, then less weekly use)
 #   PICK_WAIT_UNTIL = when the first limited account frees up (useful when PICK is empty)
+#   PICK_AT_LIMIT   = not empty if only the user's own limit is in the way at one of them
 #   fast            = skip the slow checks (used by the status bar)
 pick_account() {
   local exclude="$1" fast="$2" i a dir lu bu left week run
   local b_left=-1 b_run=0 b_week=0
-  PICK="" PICK_WAIT_UNTIL=""
+  PICK="" PICK_WAIT_UNTIL="" PICK_AT_LIMIT=""
   [ -n "$fast" ] || scan_running
   for i in "${!ACC_NAMES[@]}"; do
     a=${ACC_NAMES[$i]}; dir=${ACC_DIRS[$i]}
@@ -328,6 +366,7 @@ pick_account() {
     account_free_at "$a"
     lu=$FREE_AT
     if [ -n "$lu" ]; then
+      PICK_AT_LIMIT=$PICK_AT_LIMIT$AT_LIMIT
       if [ -z "$PICK_WAIT_UNTIL" ] || [ "$lu" -lt "$PICK_WAIT_UNTIL" ]; then PICK_WAIT_UNTIL=$lu; fi
       continue
     fi
@@ -369,15 +408,111 @@ find_claude_pid() {       # the Claude process running this hook — only if cla
   return 1
 }
 
-stop_claude_later() {     # claude-pid launcher-pid delay run-id account
-  # The handoff file gets Claude's own last status: busy, idle or waiting. SIGTERM is Claude's normal shutdown; SIGKILL only if it hangs.
-  setsid bash -c '
-    sleep "$3"
-    [ "$(ps -o ppid= -p "$1" 2>/dev/null | tr -d " ")" = "$2" ] || exit 0
-    if jq --slurpfile w "$5" ".status = \$w[0].status" "$4" > "$4.new" 2>/dev/null; then mv -f "$4.new" "$4"; else rm -f "$4.new"; fi
-    kill -TERM "$1" 2>/dev/null
-    for _ in $(seq 1 80); do kill -0 "$1" 2>/dev/null || exit 0; sleep 0.1; done
-    kill -KILL "$1" 2>/dev/null' _ "$1" "$2" "$3" "$STATE_DIR/handoff/$4.json" "$(account_dir "$5")/sessions/$1.json" </dev/null >/dev/null 2>&1 &
+started() {               # pid -> when that process was started (with the pid it is unique)
+  local stat
+  local -a fields
+  { stat=$(<"/proc/$1/stat"); } 2>/dev/null || return 0
+  read -r -a fields <<<"${stat##*) }"           # the name of the program, before it, can contain anything
+  printf '%s\n' "${fields[19]}"
+}
+
+running_commands() {      # claude-pid -> a line "pid start output-file" for every shell command that Claude runs now
+  local pid out
+  for pid in $(pgrep -P "$1" 2>/dev/null); do   # its other children (hooks, MCP servers, monitors) write to Claude itself
+    out=$(readlink "/proc/$pid/fd/1" 2>/dev/null)
+    [[ "$out" == */tasks/*.output ]] || continue
+    [[ "$(command_text "$pid")" != "tail --pid="*" -f /dev/null" ]] || continue      # it only waits for a command from before, see commands_note
+    printf '%s %s %s\n' "$pid" "$(started "$pid")" "$out"
+  done
+}
+
+command_text() {          # a command (the pid of its shell) -> what it runs
+  local text
+  text=$(ps -ww -o args= --ppid "$1" 2>/dev/null | head -n 1)
+  [ -n "$text" ] || text=$(ps -ww -o args= -p "$1" 2>/dev/null)
+  printf '%s\n' "${text:0:300}"
+}
+
+kept_commands() {         # run-id -> a line "pid output-file" for every command that went on when the account was changed, and still runs
+  local pid start out f="$STATE_DIR/runs/$1.commands"
+  [ -f "$f" ] || return 0
+  while read -r pid start out; do
+    if [[ "$pid" =~ ^[0-9]+$ ]] && [ -n "$start" ] && [ "$(started "$pid")" = "$start" ]; then printf '%s %s\n' "$pid" "$out"; fi
+  done < "$f"
+}
+
+commands_note() {         # run-id -> what the next Claude has to know about them (empty if there are none)
+  local kept pid out
+  kept=$(kept_commands "$1")
+  [ -n "$kept" ] || return 0
+  echo "The account was changed. These commands, which you had started before, are STILL RUNNING. The change did not stop them, also if a message in this conversation says that they were stopped or did not finish. Do not start them a second time."
+  while read -r pid out; do
+    printf -- '- process %s: %s\n  output: %s\n  to get a message when it ends, run this in the background: tail --pid=%s -f /dev/null\n  to stop it: pkill -s %s\n' \
+      "$pid" "$(command_text "$pid")" "$out" "$pid" "$pid"
+  done <<<"$kept"
+}
+
+stop_claude_later() {     # claude-pid launcher-pid delay run-id account — the hook that calls it has to end first
+  setsid bash -c '. "$0"; load_accounts; stop_claude "$@"' "$POOL_HOME/lib/common.sh" "$@" </dev/null >/dev/null 2>&1 &
+}
+
+# The permission mode (yolo, plan, …) of an open Claude is needed when it is closed hard, see stop_claude. Hooks tell it at every step.
+# Between two steps nothing does. But the status bar is drawn again when the user changes the mode, with nothing new in it.
+
+save_mode() {             # input of a hook
+  local head=${1:0:9000} run="$STATE_DIR/runs/$CLAUDEFULLPOOL_RUN_ID" mode='"permission_mode": ?"([A-Za-z]+)"' sid='"session_id": ?"([^"]+)"'
+  head=${head%%\"tool_calls\"*}
+  [[ "$head" != *\"agent_id\"* && "$head" =~ $mode ]] || return 0             # a sub-agent can have another mode
+  mode=${BASH_REMATCH[1]}
+  [[ "$head" =~ $sid && "$(cat "$run.json" 2>/dev/null)" == *"${BASH_REMATCH[1]}"* ]] || return 0   # a claude inside our Claude is not ours
+  printf '%s\n' "$mode" > "$run.mode"
+  : > "$run.keys"
+}
+
+watch_mode() {            # input of the status bar, account — two characters in the file .keys: the mode may have changed
+  local run="$STATE_DIR/runs/$CLAUDEFULLPOOL_RUN_ID" now status
+  now=$(jq -c 'del(.cost, .prompt_id, .rate_limits) | .prompt_cache |= .requests' <<<"$1" 2>/dev/null)
+  if [ "$now" != "$(cat "$run.bar" 2>/dev/null)" ]; then printf '%s\n' "$now" > "$run.bar"; return 0; fi
+  status=$(jq -r .status "$(account_dir "$2")/sessions/$(find_claude_pid).json" 2>/dev/null)
+  case "$status" in                             # when a command has run for 3 seconds, Claude itself draws it once more
+    busy|waiting) printf x ;;
+    *) printf xx ;;
+  esac >> "$run.keys"
+}
+
+stop_claude() {           # claude-pid launcher-pid delay run-id account; delay "idle" = as soon as Claude has ended its turn
+  local pid=$1 delay=$3 f="$STATE_DIR/handoff/$4.json" run="$STATE_DIR/runs/$4" session status mode="" keys=0 commands others child
+  session="$(account_dir "$5")/sessions/$pid.json"
+  if [ "$delay" = idle ]; then
+    for _ in $(seq 1 50); do [ "$(jq -r .status "$session" 2>/dev/null)" = busy ] || break; sleep 0.1; done
+    delay=0.5
+  fi
+  sleep "$delay"
+  [ "$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')" = "$2" ] || return 0
+  commands=$(running_commands "$pid")
+  # The handoff file gets Claude's own last status: busy, idle, shell (idle, but a command runs) or waiting. And if Claude can't save
+  # it itself (see below), the permission mode. "?" = the user has asked for the change, and may have chosen another mode before.
+  status=$(jq -r '.status // empty' "$session" 2>/dev/null)
+  if [ -n "$commands" ]; then mode=$(cat "$run.mode" 2>/dev/null); keys=$(cat "$run.keys" 2>/dev/null | wc -c); fi
+  if jq --arg status "$status" --arg mode "$mode" --argjson keys "$keys" \
+       '.status = $status | .mode = (if .reason == "manual" and $keys > 1 then "?" else $mode end)' "$f" > "$f.new" 2>/dev/null
+  then mv -f "$f.new" "$f"; else rm -f "$f.new"; fi
+  if [ -z "$commands" ]; then                   # SIGTERM is Claude's normal shutdown; SIGKILL only if it hangs
+    kill -TERM "$pid" 2>/dev/null
+    for _ in $(seq 1 80); do kill -0 "$pid" 2>/dev/null || return 0; sleep 0.1; done
+    kill -KILL "$pid" 2>/dev/null
+    return 0
+  fi
+  # In a normal shutdown Claude ends the commands that it runs, also a training of many hours. Closed hard, it can't:
+  # they go on, and session-start.sh tells the next Claude about them. Its other children end as usual.
+  others=$(pgrep -P "$pid")
+  printf '%s\n' "$commands" >> "$run.commands"
+  kill -KILL "$pid" 2>/dev/null
+  for child in $others; do
+    [[ $'\n'"$commands" != *$'\n'"$child "* ]] || continue
+    kill -TERM -- "-$child" 2>/dev/null || kill -TERM "$child" 2>/dev/null
+  done
+  return 0
 }
 
 write_handoff() {         # run-id session reason from-account folder [to-account] [message]
@@ -403,7 +538,7 @@ transcript() {            # conversation -> its file
 
 cut_off() {               # conversation last-status -> was Claude still working on it when it was stopped?
   local f
-  [ "$2" != idle ] || return 1                  # it had finished, or the user had stopped it with Esc
+  case "$2" in idle|shell) return 1 ;; esac     # it had finished, or the user had stopped it with Esc ("shell": a command still runs)
   f=$(transcript "$1")
   [ -n "$f" ] || return 1
   # Then the conversation ends with a message or a tool, not with an answer. "!" and local commands do not count.

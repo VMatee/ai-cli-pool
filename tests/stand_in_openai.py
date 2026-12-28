@@ -1,7 +1,8 @@
 """A stand-in for OpenAI's server (see stand_in.py), for the real Codex.
 
-It answers every question with "ANSWER-FROM-acct-1". "RUNSHELL: command" makes Codex run that command, and
-"RUNAGENT" makes it start a sub-agent. More in state.json:
+It answers every question with "ANSWER-FROM-acct-1". "RUNSHELL: command" makes Codex run that command, "RUNSTEPS 5:
+command" runs it five times in one turn, one after the other, "RUNPOLL 5: command" starts it and looks at it five times
+while it runs, and "RUNAGENT" makes it start a sub-agent. More in state.json:
     delay            seconds before an answer
     down             the quota can't be read
     refuse_before    logins made before this time are refused
@@ -117,7 +118,8 @@ class OpenAI(StandIn):
             (FOLDER / "state.json").write_text(json.dumps(everyone))
         quota = state(account)
         headers = [("x-codex-primary-used-percent", quota["used5"]), ("x-codex-primary-window-minutes", 300),
-                   ("x-codex-primary-reset-at", quota["reset5"])]
+                   ("x-codex-primary-reset-at", quota["reset5"]), ("x-codex-secondary-used-percent", quota["used7"]),
+                   ("x-codex-secondary-window-minutes", 10080), ("x-codex-secondary-reset-at", quota["reset7"])]
         (FOLDER / "last-request.json").write_text(json.dumps(question))
         if max(quota["used5"], quota["used7"]) >= 100:
             note(account, "limit")
@@ -126,20 +128,31 @@ class OpenAI(StandIn):
                 "type": "usage_limit_reached", "message": "The usage limit has been reached", "plan_type": "plus",
                 "resets_at": reset, "resets_in_seconds": max(0, reset - int(time.time()))}}, headers)
 
-        last = max((k for k, item in enumerate(items) if item.get("role") == "user"), default=len(items))
-        typed = json.dumps(items[last:last + 1], ensure_ascii=False)
-        results = sum("call_output" in str(item.get("type")) for item in items[last:])
-        command = re.search(r"RUNSHELL:([^\"\\]+)", typed)
+        def since(k):
+            return sum("call_output" in str(item.get("type")) for item in items[k:])
+
+        said = [(k, json.dumps(item, ensure_ascii=False)) for k, item in enumerate(items) if item.get("role") == "user"]
+        last, typed = said[-1] if said else (len(items), "")
+        results, code = since(last), None
+        if (command := re.search(r"RUNSHELL:([^\"\\]+)", typed)) and not results:
+            code = "exec_command({cmd:" + json.dumps(command[1].strip()) + "})"
+        for k, text in said:                                # they go on after a switch in the middle of them
+            work = re.search(r"RUN(STEPS|POLL) (\d+):([^\"\\]+)", text)
+            if work and work[1] == "STEPS" and since(k) < int(work[2]) or work and work[1] == "POLL" and not since(k):
+                code = "exec_command({cmd:" + json.dumps(work[3].strip()) + ", yield_time_ms: 1000})"
+            elif work and work[1] == "POLL" and since(k) <= int(work[2]):
+                running = re.findall(r"session.{0,3}ID (\d+)|session_id\W+(\d+)|running (\d+)", everything)[-1]
+                code = "write_stdin({session_id: " + "".join(running) + ", chars: '', yield_time_ms: 5000})"
         time.sleep(quota.get("delay", 0))
         if "RUNAGENT" in typed and not sub_agent and results < 2:
             name, arguments = [("spawn_agent", {"task_name": "helper", "message": "SUBTASK", "fork_turns": "none"}),
                                ("wait_agent", {"timeout_ms": 20000})][results]
             item = {"type": "function_call", "id": f"fc_{results}", "call_id": f"call_{results}",
                     "namespace": "collaboration", "name": name, "arguments": json.dumps(arguments)}
-        elif command and not results:
-            code = "text(await tools.exec_command({cmd:" + json.dumps(command[1].strip()) + "}))"
-            item = {"type": "custom_tool_call", "id": "ctc_1", "call_id": "call_1", "status": "completed",
-                    "name": "exec", "input": code}
+        elif code:
+            call = time.time_ns()
+            item = {"type": "custom_tool_call", "id": f"ctc_{call}", "call_id": f"call_{call}", "status": "completed",
+                    "name": "exec", "input": f"text(await tools.{code})"}
         else:
             item = {"type": "message", "role": "assistant", "id": "msg_1",
                     "content": [{"type": "output_text", "text": f"ANSWER-FROM-{account}"}]}

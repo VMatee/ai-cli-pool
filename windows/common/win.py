@@ -15,7 +15,7 @@ HOME = os.path.expanduser("~")
 BIN = os.path.join(HOME, ".local", "bin")           # the commands are here, and Claude Code's own installer uses it too
 TICK, CROSS = "√", "×"                              # these are in every console font
 
-kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel32, ntdll = ctypes.WinDLL("kernel32", use_last_error=True), ctypes.WinDLL("ntdll")
 for name, result, arguments in (
         ("OpenProcess", wintypes.HANDLE, (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)),
         ("CloseHandle", wintypes.BOOL, (wintypes.HANDLE,)),
@@ -33,8 +33,18 @@ for name, result, arguments in (
                                           wintypes.DWORD, wintypes.HANDLE)),
         ("GetConsoleScreenBufferInfo", wintypes.BOOL, (wintypes.HANDLE, ctypes.c_void_p)),
         ("ReadConsoleOutputCharacterW", wintypes.BOOL, (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes._COORD, ctypes.c_void_p)),
-        ("GetShortPathNameW", wintypes.DWORD, (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD))):
-    function = getattr(kernel32, name)
+        ("GetShortPathNameW", wintypes.DWORD, (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)),
+        ("GetCurrentProcess", wintypes.HANDLE, ()),
+        ("ReadProcessMemory", wintypes.BOOL, (wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)),
+        ("DuplicateHandle", wintypes.BOOL, (wintypes.HANDLE, wintypes.HANDLE, wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+                                            wintypes.BOOL, wintypes.DWORD)),
+        ("GetFileType", wintypes.DWORD, (wintypes.HANDLE,)),
+        ("GetFinalPathNameByHandleW", wintypes.DWORD, (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)),
+        ("CreateJobObjectW", wintypes.HANDLE, (ctypes.c_void_p, wintypes.LPCWSTR)),
+        ("SetInformationJobObject", wintypes.BOOL, (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)),
+        ("AssignProcessToJobObject", wintypes.BOOL, (wintypes.HANDLE, wintypes.HANDLE)),
+        ("NtQueryInformationProcess", wintypes.LONG, (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.ULONG, ctypes.c_void_p))):
+    function = getattr(ntdll if name.startswith("Nt") else kernel32, name)
     function.restype, function.argtypes = result, arguments
 
 
@@ -75,22 +85,92 @@ def started(process):
         kernel32.CloseHandle(handle)
 
 
-def stop_tree(process):
-    """End a process and everything it started. Windows has no polite way to do that from outside."""
-    table, family = processes(), {process: started(process)}
-    if family[process] is None:
-        return
+def family(process, without=()):
+    """A process and everything it started, but not these and what they started: {process: when it was started}, the parents first"""
+    table, found = processes(), {process: started(process)}
+    if found[process] is None:
+        return {}
     for parent in (waiting := [process]):
         for child, (its_parent, _) in table.items():
-            since = started(child) if its_parent == parent and child not in family else None
-            if since and since >= family[parent]:                   # else its parent's number is a used one
-                family[child] = since
+            since = started(child) if its_parent == parent and child not in found and child not in without else None
+            if since and since >= found[parent]:                    # else its parent's number is a used one
+                found[child] = since
                 waiting.append(child)
-    for member, since in family.items():
+    return found
+
+
+def stop_tree(process, spare=()):
+    """End a process and everything it started, but not these and what they started. Windows has no polite way to do that from outside."""
+    for member, since in family(process, spare).items():
         handle = kernel32.OpenProcess(1, False, member) if started(member) == since else None
         if handle:
             kernel32.TerminateProcess(handle, 1)
             kernel32.CloseHandle(handle)
+
+
+def about(process):
+    """(its command line, the file that its output goes to), "" for what is not known or is no file.
+    Windows keeps both in the memory of the process itself, at the same places since Windows Vista."""
+    line, path = "", ""
+    handle = kernel32.OpenProcess(0x0450, False, process)           # ask about it, read its memory, borrow its files
+    if not handle:
+        return line, path
+
+    def read(address, kind):
+        value = kind()
+        if not kernel32.ReadProcessMemory(handle, address, ctypes.byref(value), ctypes.sizeof(value), None):
+            raise OSError("it has ended, or it is protected")
+        return value.value
+
+    try:
+        basic, ours = (ctypes.c_uint64 * 6)(), wintypes.HANDLE()
+        if ntdll.NtQueryInformationProcess(handle, 0, basic, ctypes.sizeof(basic), None):
+            return line, path
+        settings = read(basic[1] + 0x20, ctypes.c_uint64)
+        length = read(settings + 0x70, ctypes.c_uint16) // 2
+        line = read(read(settings + 0x78, ctypes.c_uint64), ctypes.c_wchar * length) if length else ""
+        output = read(settings + 0x28, ctypes.c_uint64)
+        if output and kernel32.DuplicateHandle(handle, output, kernel32.GetCurrentProcess(), ctypes.byref(ours), 0, False, 2):
+            if kernel32.GetFileType(ours) == 1:                     # a file on a disk, not a pipe or a console
+                buffer = ctypes.create_unicode_buffer(32768)
+                kernel32.GetFinalPathNameByHandleW(ours, buffer, 32768, 0)
+                path = buffer.value.removeprefix("\\\\?\\")
+            kernel32.CloseHandle(ours)
+    except OSError:
+        pass
+    finally:
+        kernel32.CloseHandle(handle)
+    return line, path
+
+
+class Leash:
+    """Processes that end together with this program, also when its window is closed with the X: Windows closes its jobs then.
+    Everything they start from now on belongs to them."""
+
+    def __init__(self):
+        self.jobs = []
+
+    def limit(self, job, flags):
+        settings = (ctypes.c_uint32 * 36)()                         # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        settings[4] = flags
+        return kernel32.SetInformationJobObject(job, 9, settings, ctypes.sizeof(settings))
+
+    def hold(self, process):
+        """Every process gets its own job: two that are in different jobs already can't come into the same one."""
+        handle, job = kernel32.OpenProcess(0x0101, False, process), kernel32.CreateJobObjectW(None, None)
+        if handle and job and self.limit(job, 0x2000) and kernel32.AssignProcessToJobObject(job, handle):       # 0x2000: end them when it is closed
+            self.jobs.append(job)
+        elif job:
+            kernel32.CloseHandle(job)
+        if handle:
+            kernel32.CloseHandle(handle)
+
+    def let_go(self):
+        """They go on when this program ends."""
+        for job in self.jobs:
+            self.limit(job, 0)
+            kernel32.CloseHandle(job)
+        self.jobs = []
 
 
 def leave_ctrl_c_to_the_program():
@@ -159,8 +239,9 @@ class Console:
         for which, mode in self.modes.items():
             set_console_mode(which, mode)
         forget_keys()
-        if colors():        # cursor on; paste, focus and mouse reports off; normal keyboard
-            print("\033[?25h\033[?2004l\033[?1004l\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[<u\033[0m", flush=True)
+        if colors():        # what the program does itself at a normal end, and its input box goes away
+            print("\033[?2026l\0337\033[?1049l\033[?1004l\033[>4m\033[<u\033[?2031l\033[?2004l\033(B\033[0m\033[?1016l\033[?1006l\033[?1003l"
+                  "\033[?1002l\033[?1000l\033[?7h\033[?25h\0337\033[r\0338\r\033[J", flush=True)
 
 
 class Wait:

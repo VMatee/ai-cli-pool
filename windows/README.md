@@ -49,7 +49,7 @@ If OneDrive syncs that folder, move the file to private storage and check synced
 ## Good to know
 
 - Windows and WSL are two separate installations, each with its own logins and conversations.
-- Closing the window of the terminal also ends the AI in it. `resume` opens the conversation again.
+- Closing the window of the terminal also ends the AI in it and the commands that it runs. `resume` opens the conversation again.
 - At "all accounts are used up" keep the PC awake: a sleeping PC can't continue.
 
 ## If something is wrong
@@ -75,7 +75,8 @@ Your logins and conversations stay.
 | `tests/` | the tests |
 | `python/` | the small Python, only on PCs where it is installed |
 
-Both platforms use [../common/accounts.py](../common/accounts.py) for account numbers and the terminal menu.
+Both platforms use [../common/accounts.py](../common/accounts.py) for account numbers and the terminal menu, and
+[../common/quota_limits.py](../common/quota_limits.py) for the quota limits.
 
 - `windows/tests/run.sh` tests this version on Linux, where a stand-in plays the part of Windows.
 - `python windows/tests/quick.py` and `python windows/tests/run.py` test it on a real Windows.

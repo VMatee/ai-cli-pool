@@ -58,6 +58,8 @@ class WindowsPC(bench.PC):
         else:
             self.program_file.symlink_to(os.environ["PROGRAM"])
             (self.bin / "git.exe").symlink_to("/usr/bin/git")
+            (self.bin / "taskkill").write_text('#!/bin/sh\npkill -s "$2"\n')
+            (self.bin / "taskkill").chmod(0o755)
 
     def connect(self, port):
         super().connect(port)

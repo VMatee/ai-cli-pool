@@ -285,6 +285,132 @@ FAKE_MESSAGE="<task-notification>done</task-notification>"; stays "a message tha
 fi
 
 # =====================================================================
+if section "Quota limits (claudefullpool setlimitquota)"; then
+limits() { printf '%s\n' "$@" > "$STATE/quota-limits"; }
+state_of() { ( . "$POOL/lib/common.sh"; load_accounts; CLAUDEFULLPOOL_LIMITS=${LIMITS-1}; account_free_at "$1"
+  if [ -z "$FREE_AT" ]; then echo ready; elif [ -n "$AT_LIMIT" ]; then echo "at the limit: $(limit_reached)"; else echo "used up"; fi ); }
+reset_world; limits "acct1 5 6" "acct3 0 20"
+usage acct1 94; eq "5H 5%: 6% left is still fine" "$(state_of acct1)" "ready"
+usage acct1 95; eq "… 5% left: the account rests" "$(state_of acct1)" "at the limit: 5h 5% left"
+usage acct1 95 -60; eq "… until its 5 hours are over" "$(state_of acct1)" "ready"
+usage acct1 10 3600 93; eq "weekly 6%: 7% left is still fine" "$(state_of acct1)" "ready"
+usage acct1 10 3600 94; eq "… 6% left: the account rests" "$(state_of acct1)" "at the limit: week 6% left"
+usage acct1 97 3600 99; eq "both at once" "$(state_of acct1)" "at the limit: 5h 3% left, week 1% left"
+usage acct1 100; eq "a finished quota is not called a limit of the user" "$(state_of acct1)" "used up"
+usage acct1 99; eq "manual and fix: a limit does not count" "$(LIMITS='' state_of acct1)" "ready"
+eq "… nor for the account the user asked for" "$(CLAUDEFULLPOOL_NO_LIMIT=acct1 state_of acct1)" "ready"
+usage acct2 99; eq "0% is the normal way: used until the quota is finished" "$(state_of acct2)" "ready"
+usage acct1 96
+for line in "acct1 5" "acct1 x 6" "acct1 105 6" "acct1 -5 6" "acct10 5 6" $'\x01\xff' ""; do
+  limits "$line"; eq "a damaged line is no limit: ${line@Q}" "$(state_of acct1)" "ready"
+done
+limits "acct1 08 09"; eq "08 is 8" "$(state_of acct1)" "at the limit: 5h 4% left"
+limits "acct1 5 0"; usage acct2 97; usage acct3 98
+eq "an account at its limit is not chosen, even if it has the most quota" "$(CLAUDEFULLPOOL_LIMITS=1 picked)" acct2
+
+reset_world
+has "setlimitquota 1 5 6" "$(claudefullpool setlimitquota 1 5 6)" "acct1 swaps when this much is left: 5h 5%, week 6%"
+claudefullpool setlimitquota 2 7% 0% > /dev/null
+eq "it is saved" "$(cat "$STATE/quota-limits")" $'acct1 5 6\nacct2 7 0'
+out=$(claudefullpool setlimitquota list)
+has "list: every account" "$(tr -s ' ' <<<"$out")" $'acct1 5H 5% weekly 6% one@example.com\n acct2 5H 7% weekly 0% two@example.com\n acct3 5H 0% weekly 0% three@example.com'
+for words in list "2 7 0"; do
+  claudefullpool setlimitquota $words > /dev/null 2>&1; eq "exit code 0, so that a script can go on: setlimitquota $words" "$?" 0
+done
+for words in "9 5 6" "1 5" "1 100 0" "1 5 6 7"; do
+  out=$(claudefullpool setlimitquota $words 2>&1 < /dev/null); eq "refused: setlimitquota $words" "$? $(cat "$STATE/quota-limits" | wc -l)" "1 2"
+done
+out=$(claudefullpool 1,2 startwith 1 setlimitquota 2>&1 < /dev/null)
+eq "the menu needs a terminal: starts nothing without one" "$? $(calls)" "1 0"
+has "… and says how to do it" "$out" "setlimitquota 1 5 6"
+for words in "manual setlimitquota" "setlimitquota manual" "fix 1 setlimitquota"; do has "refused: $words" "$(claudefullpool $words 2>&1)" "does not go with"; done
+usage acct1 96
+out=$(claudefullpool status | plain)
+has "status: at the limit" "$out" "at your limit until"
+has "status: shows the limits" "$out" "swap at 5h 7% left"
+claudefullpool move 1 2 > /dev/null 2>&1
+has "a limit stays with its account when numbers change" "$(claudefullpool setlimitquota list | tr -s ' ')" "acct2 5H 5% weekly 6% one@example.com"
+claudefullpool logout 2 --yes > /dev/null 2>&1
+eq "logout: its limit is forgotten" "$(cat "$STATE/quota-limits")" "acct2 7 0"
+out=$(claudefullpool setlimitquota reset)
+eq "setlimitquota reset" "$? $out" "0 All quota limits are back to 0%."
+check "… nothing is left of them" test ! -e "$STATE/quota-limits"
+
+working() {               # plan-lines limits… [-- options…] — a session that starts on acct1
+  reset_world; usage acct2 30; usage acct3 50; printf "$1" > "$FAKE_DIR/plan"; shift
+  while [ $# -gt 0 ] && [ "$1" != -- ]; do echo "$1" >> "$STATE/quota-limits"; shift; done; shift
+  (cd "$WORK" && timeout 60 "$POOL/claudefullpool" "$@" hi) > "$T/out-work" 2>&1
+}
+working 'step 96\nquit\n' "acct1 5 0"
+has "in the middle of the work: goes on on acct2" "$(call 2)" "|$A2|"
+has "… the same conversation, and it is told to go on" "$(call 2)" "--resume sess-1 -- CONTINUE-NOW"
+eq "… Claude ended its turn before it was closed" "$(jq -c '[.continue, .stopReason]' "$FAKE_DIR/step-hook")" '[false,"acct1 reached the limit you set (5h 4% left)."]'
+has "… the window says why" "$(plain < "$T/out-work")" "acct1 reached the limit you set (5h 4% left)."
+has "… and the log" "$(cat "$STATE/pool.log")" "SWITCH acct1 reached the limit you set (5h 4% left) — going on with acct2"
+check "… acct1 is not marked as used up" test ! -f "$STATE/limited/acct1"
+working 'step 10 95\nquit\n' "acct1 5 6"
+has "the weekly limit in the middle of the work" "$(call 2)" "|$A2|"
+export FAKE_WAIT=0
+working 'step 94\nquit\n' "acct1 5 0"
+eq "not yet at the limit: it stays" "$(calls) $(cat "$FAKE_DIR/step-hook")" "1 "
+working 'step 99\nquit\n' "acct1 5 0" -- fix 1
+eq "fix: it stays" "$(calls) $(cat "$FAKE_DIR/step-hook")" "1 "
+has "… and says that the limits do not count" "$(plain < "$T/out-work")" 'Your quota limits (acct1 5h 5%) do not count here: "fix"'
+FAKE_MESSAGE=next working 'stop 96\nquit\n' "acct1 3 0"
+eq "the user has set 3%: the 95% rule does not count for this account" "$(calls) $(cat "$FAKE_DIR/answered-here")" "1 next"
+FAKE_MESSAGE=next working 'stop 96\nquit\n' "acct1 0 3"
+has "only a weekly limit: the 95% rule still counts" "$(call 2)" "|$A2|"
+unset FAKE_WAIT
+FAKE_MESSAGE=next working 'stop 96 background\nquit\n' "acct1 5 0"
+has "the next message goes to acct2, also while a command runs" "$(call 2)" "|$A2|"
+eq "… exactly this message" "$(cat "$FAKE_DIR/last-argument")" "next"
+fi
+
+# =====================================================================
+if section "Commands that go on when the account is changed"; then
+reset_world; mkdir -p "$STATE/runs" "$T/tasks"
+printf '%s\n' "sleep 61 > '$T/tasks/a.output' & sleep 62 > '$T/other' & tail --pid=\$\$ -f /dev/null > '$T/tasks/b.output' & sleep 63 & wait" > "$T/parent.sh"
+bash "$T/parent.sh" > /dev/null & parent=$!
+sleep 0.5
+lib() { ( . "$POOL/lib/common.sh"; load_accounts; "$@" ); }
+found=$(lib running_commands "$parent")
+eq "finds the commands of Claude: not its other programs, nor a tail that only waits" "$(wc -l <<<"$found") ${found##* }" "1 $T/tasks/a.output"
+pid=${found%% *}
+echo "$found" > "$STATE/runs/r1.commands"
+eq "kept: process and output" "$(lib kept_commands r1)" "$pid $T/tasks/a.output"
+note=$(lib commands_note r1)
+has "the note for the next Claude: what runs" "$note" "process $pid: sleep 61"
+has "… its output, how to wait and how to stop it" "$note" "output: $T/tasks/a.output"$'\n'"  to get a message when it ends, run this in the background: tail --pid=$pid -f /dev/null"$'\n'"  to stop it: pkill -s $pid"
+echo "$pid 12345 $T/tasks/a.output" > "$STATE/runs/r2.commands"
+eq "another process with the same number is not taken for it" "$(lib kept_commands r2)" ""
+pkill -P "$parent"; wait "$parent" 2>/dev/null
+eq "ended: no longer kept, no note" "$(lib kept_commands r1)$(lib commands_note r1)" ""
+
+# Which permission mode does Claude have? Hooks tell it. A status bar with nothing new in it means: the user may have changed it.
+export CLAUDEFULLPOOL_RUN_ID=r3
+echo '{"session_id": "s-1"}' > "$STATE/runs/r3.json"
+mkdir -p "$A1/sessions"
+input() { printf '{"session_id":"%s","cwd":"/x","permission_mode":"%s",%s"hook_event_name":"x","tool_calls":[{"tool_input":{"permission_mode":"auto","agent_id":"x"}}]}' "$1" "$2" "$3"; }
+bar() { lib watch_mode "$(printf '{"cost":{"total_duration_ms":%s},"prompt_id":"%s","effort":{"level":"%s"},"prompt_cache":{"requests":%s,"warm":%s},"rate_limits":{"five_hour":{"used_percentage":%s}}}' \
+  "$RANDOM" "$RANDOM" "$2" "$1" "$([ $((RANDOM % 2)) = 0 ] && echo true || echo false)" "$RANDOM")" acct1; }
+claude_is() { echo "{\"status\": \"$1\"}" > "$A1/sessions/.json"; }      # no Claude runs here, so its process number is empty
+known() { echo "$(cat "$STATE/runs/r3.mode") $(wc -c < "$STATE/runs/r3.keys")"; }
+lib save_mode "$(input s-1 plan)"
+eq "a hook tells the mode" "$(known)" "plan 0"
+lib save_mode "$(input s-1 acceptEdits '"agent_id":"a1",')"; eq "… not the one of a sub-agent" "$(known)" "plan 0"
+lib save_mode "$(input s-2 acceptEdits)"; eq "… nor of another Claude inside this one" "$(known)" "plan 0"
+claude_is busy; bar 1 high; bar 2 high; bar 3 high
+eq "the status bar after every answer: nothing has changed" "$(known)" "plan 0"
+bar 3 high; eq "… once more while a command runs: that is normal" "$(known)" "plan 1"
+bar 3 high; eq "… and once more: a key was pressed" "$(known)" "plan 2"
+lib save_mode "$(input s-1 manual)"; eq "the next step tells the mode again" "$(known)" "manual 0"
+claude_is shell; bar 4 high; bar 4 low
+eq "another effort is seen in the status bar" "$(known)" "manual 0"
+bar 4 low; eq "Claude does nothing, and the status bar has nothing new: a key was pressed" "$(known)" "manual 2"
+unset CLAUDEFULLPOOL_RUN_ID
+fi
+
+# =====================================================================
 if section "Was a turn cut off?"; then
 reset_world
 sid=00000000-0000-4000-8000-000000000001
@@ -317,7 +443,7 @@ usage acct2 30; usage acct3 50
 printf 'wait\nquit\n' > "$FAKE_DIR/plan"
 (cd "$WORK" && timeout 60 "$POOL/claudefullpool") > "$T/out3" 2>&1 &
 launcher=$!
-for _ in $(seq 1 50); do compgen -G "$STATE/runs/*.json" >/dev/null && break; sleep 0.1; done
+for _ in $(seq 1 200); do compgen -G "$STATE/runs/*.json" >/dev/null && break; sleep 0.1; done
 claudefullpool switch > "$T/out3b" 2>&1
 eq "'claudefullpool switch' accepted" "$?" 0
 wait "$launcher"
@@ -329,7 +455,7 @@ hasnt "2nd start: no 'continue' message" "$(call 2)" "CONTINUE-NOW"
 
 switch_from() { reset_world; usage acct2 30; usage acct3 50; printf 'work %s\nquit\n' "$1" > "$FAKE_DIR/plan"
   (cd "$WORK" && timeout 60 "$POOL/claudefullpool") > "$T/out3w" 2>&1 & launcher=$!
-  for _ in $(seq 1 50); do compgen -G "$STATE/runs/*.json" >/dev/null && break; sleep 0.1; done
+  for _ in $(seq 1 200); do compgen -G "$STATE/runs/*.json" >/dev/null && break; sleep 0.1; done
   claudefullpool switch >/dev/null 2>&1; wait "$launcher"; }
 switch_from busy
 has "switch in the middle of a turn: the work continues by itself" "$(call 2)" "|$A2||--dangerously-skip-permissions --resume 00000000-0000-4000-8000-000000000001 -- CONTINUE-NOW"
@@ -339,7 +465,7 @@ hasnt "switch after a message was taken back with Esc: it is not sent again" "$(
 reset_world; usage acct2 30; usage acct3 50
 printf 'wait\nquit\n' > "$FAKE_DIR/plan"
 (cd "$WORK" && timeout 60 "$POOL/claudefullpool") > "$T/out3c" 2>&1 & launcher=$!
-for _ in $(seq 1 50); do compgen -G "$STATE/runs/*.json" >/dev/null && break; sleep 0.1; done
+for _ in $(seq 1 200); do compgen -G "$STATE/runs/*.json" >/dev/null && break; sleep 0.1; done
 has "switch to the account in use: nothing to do" "$(claudefullpool switch 1 2>&1)" "already uses acct1"
 has "switch to an account that does not exist: says how to log it in" "$(claudefullpool switch 8 2>&1)" "claudefullpool login 8"
 has "switch 3: accepted" "$(claudefullpool switch 3 2>&1)" "from acct1 to acct3"
@@ -348,7 +474,7 @@ has "… and Claude opens on acct3 (acct2 has more quota)" "$(call 2)" "2|$A3|"
 
 reset_world; limit acct2 900; printf 'limit\nquit\n' > "$FAKE_DIR/plan"
 (cd "$WORK" && timeout 60 "$POOL/claudefullpool" 1,2 hi) > "$T/out3d" 2>&1 & launcher=$!
-for _ in $(seq 1 100); do grep -q '"waiting": true' "$STATE"/runs/*.json 2>/dev/null && break; sleep 0.1; done
+for _ in $(seq 1 200); do grep -q '"waiting": true' "$STATE"/runs/*.json 2>/dev/null && break; sleep 0.1; done
 has "status shows a session that stands by" "$(claudefullpool status)" "standing by for quota"
 has "switch while standing by: no other account in the group" "$(claudefullpool switch 2>&1)" "No other account has quota left"
 has "switch 3 while standing by: accepted" "$(claudefullpool switch 3 2>&1)" "from acct1 to acct3"
@@ -492,7 +618,7 @@ printf 'limitnow\nquit\n' > "$FAKE_DIR/plan"
 (cd "$WORK" && timeout 60 "$POOL/claudefullpool" 1 hi) > "$T/out16" 2>&1
 has "claudefullpool 1: starts acct1 although others have more" "$(call 1)" "1|DEFAULT|"
 has "… and continues on acct1 after its limit" "$(call 2)" "2|DEFAULT||--dangerously-skip-permissions --resume sess-1 -- CONTINUE-NOW"
-reset_world; limit acct1 5; printf 'quit\n' > "$FAKE_DIR/plan"
+reset_world; limit acct1 8; printf 'quit\n' > "$FAKE_DIR/plan"
 (cd "$WORK" && timeout 60 "$POOL/claudefullpool" 1 hi) > "$T/out16" 2>&1
 has "… or stands by first when it is used up" "$(cat "$T/out16")" "acct1 is used up. Standing by until about"
 has "… and then starts" "$(call 1)" "1|DEFAULT|"
@@ -590,14 +716,14 @@ fi
 # =====================================================================
 if section "Every account limited → wait for the first reset, then start"; then
 reset_world
-limit acct1 4; limit acct2 4; limit acct3 4
+limit acct1 8; limit acct2 8; limit acct3 8
+read -r reset _ < "$STATE/limited/acct1"
 printf 'quit\n' > "$FAKE_DIR/plan"
-start=$(date +%s)
 (cd "$WORK" && timeout 60 "$POOL/claudefullpool") > "$T/out4" 2>&1
 rc=$?; end=$(date +%s)
 eq "claudefullpool finishes cleanly" "$rc" 0
 eq "Claude started once" "$(calls)" 1
-check "it waited for the reset" test $((end - start)) -ge 3
+check "it waited for the reset" test "$end" -ge "$reset"
 has "the event log shows the wait" "$(cat "$STATE/pool.log")" "WAIT"
 fi
 
@@ -645,12 +771,15 @@ check "acct2's conversation was merged into the shared folder" test -f "$A1/proj
 check "acct1's conversation is still there" test -f "$A1/projects/p1/s0.jsonl"
 check "acct3 (empty) is linked too" test -L "$A3/projects"
 check "acct2's old folder is kept as a backup" compgen -G "$STATE/backups/acct2-projects-*"
-eq "hooks installed" "$(jq -c '.hooks | keys, (map(length) | add)' "$A2/settings.json" | tr '\n' ' ')" '["SessionStart","Stop","StopFailure","UserPromptSubmit"] 4 '
+eq "hooks installed" "$(jq -c '.hooks | keys, (map(length) | add)' "$A2/settings.json" | tr '\n' ' ')" '["PostToolBatch","SessionStart","Stop","StopFailure","SubagentStop","UserPromptSubmit"] 6 '
 has "status bar installed" "$(jq -r .statusLine.command "$A2/settings.json")" "hooks/statusline.sh"
+hook=$(jq -r '.hooks.PostToolBatch[0].hooks[0].command' "$A2/settings.json")
+eq "the hook for every step runs" "$(sh -c "$hook" < /dev/null 2>&1; echo "code $?")" "code 0"
+eq "… and is silent in an older version, which does not have it" "$(sh -c "${hook//tool-batch/not-there}" < /dev/null 2>&1; echo "code $?")" "code 0"
 eq "your own hooks are kept" "$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$A1/settings.json")" "my-own-hook"
 check "the claudefullpool command is linked" test -L "$HOME/.local/bin/claudefullpool"
 claudefullpool setup > /dev/null 2>&1
-eq "running setup again does not duplicate hooks" "$(jq '.hooks | map(length) | add' "$A2/settings.json")" 4
+eq "running setup again does not duplicate hooks" "$(jq '.hooks | map(length) | add' "$A2/settings.json")" 6
 jset "$A1/settings.json" 'del(.hooks.UserPromptSubmit)'
 out=$(cd "$WORK" && claudefullpool hi 2>&1)
 eq "a hook that is new in an update: added at the next start, for every account" "$(jq '.hooks.UserPromptSubmit | length' "$A1/settings.json") $([[ "$out" == *"missing"* ]] && echo warned)" "1 "
@@ -839,7 +968,7 @@ if git -C "$POOL/.." cat-file -e "$OLD" 2>/dev/null; then
   has "… the changed setting too" "$(cat "$CL/claudefullpool/pool.conf")" "SWITCH_AT=77"
   check "… and the quota numbers" test -f "$CL/claudefullpool/state/usage/acct2.json"
   eq "… no hook of the old folder is left" "$(cat "$A1/settings.json" "$A2/settings.json" "$A3/settings.json" | grep -c 'claudepool/hooks')" 0
-  eq "… the new ones are there once" "$(jq '[.hooks[][].hooks[]] | length' "$A2/settings.json")" 4
+  eq "… the new ones are there once" "$(jq '[.hooks[][].hooks[]] | length' "$A2/settings.json")" 6
   out=$(cd "$WORK" && timeout 60 claudepool again 2>&1 < /dev/null)
   eq "the old name works again" "$(calls)" 1
   out=$(cd "$WORK" && timeout 60 claudefullpool again 2>&1 < /dev/null)

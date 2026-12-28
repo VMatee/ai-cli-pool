@@ -7,6 +7,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -220,6 +221,123 @@ check("… and status says how to repair it", "logged out — claudefullpool log
 run_hook("stop-failure", {"error": "rate_limit", "session_id": SID}, CLAUDEFULLPOOL_RUN_ID="r1")
 check("no switch outside claudefullpool, or in a Claude that was started inside it", not os.path.exists(pool.state("handoff")))
 
+section("Quota limits (claudefullpool setlimitquota)")
+
+
+def limits(*lines):
+    win.write_text(pool.state("quota-limits"), "".join(line + "\n" for line in lines))
+
+
+def state_of(name):
+    return pool.at_limit(name) and "at the limit: " + pool.at_limit(name) or ("used up" if pool.free_at(name) else "ready")
+
+
+os.environ["CLAUDEFULLPOOL_LIMITS"] = "1"
+limits("acct1 5 6", "acct3 0 20")
+for used, week, expected in ((94, 10, "ready"), (95, 10, "at the limit: 5h 5% left"), (10, 93, "ready"), (10, 94, "at the limit: week 6% left"),
+                             (97, 99, "at the limit: 5h 3% left, week 1% left"), (100, 10, "used up")):
+    usage(1, used, week=week)
+    eq(f"5H 5%, weekly 6%: {100 - used}% and {100 - week}% left", state_of("acct1"), expected)
+usage(1, 95, reset=-60)
+eq("… until its 5 hours are over", state_of("acct1"), "ready")
+usage(1, 99), usage(2, 99)
+eq("0% is the normal way: used until the quota is finished", state_of("acct2"), "ready")
+os.environ["CLAUDEFULLPOOL_NO_LIMIT"] = "acct1"
+eq("a limit does not count for the account the user asked for", state_of("acct1"), "ready")
+os.environ.update(CLAUDEFULLPOOL_NO_LIMIT="", CLAUDEFULLPOOL_LIMITS="")
+eq("… nor with manual and fix", state_of("acct1"), "ready")
+os.environ["CLAUDEFULLPOOL_LIMITS"] = "1"
+usage(1, 96), usage(2, 97), usage(3, 98)
+eq("an account at its limit is not chosen, even if it has the most quota", picked(), "acct2")
+for line in ("acct1 5", "acct1 x 6", "acct1 105 6", "acct1 -5 6", "acct10 5 6", "\x01\xff", ""):
+    limits(line)
+    eq(f"a damaged line is no limit: {line!r}", state_of("acct1"), "ready")
+limits("acct1 08 09")
+eq("08 is 8", state_of("acct1"), "at the limit: 5h 4% left")
+os.remove(pool.state("quota-limits"))
+os.environ["POOL_NO_UPDATE"] = "1"
+text = said(tool.main, ["setlimitquota", "1", "5", "6"]) + said(tool.main, ["setlimitquota", "2", "7%", "0%"]) + said(tool.main, ["setlimitquota", "list"])
+check("setlimitquota 1 5 6, and list", all(part in " ".join(text.split()) for part in (
+    "acct1 swaps when this much is left: 5h 5%, week 6%", "acct1 5H 5% weekly 6% one@example.com", "acct2 5H 7% weekly 0% two@", "acct3 5H 0% weekly 0% three@")), text)
+eq("it is saved", win.read_text(pool.state("quota-limits")).splitlines(), ["acct1 5 6", "acct2 7 0"])
+status = " ".join(re.sub(r"\033\[\d+m", "", said(tool.cmd_status)).split())
+check("status shows them", re.search(r"acct1 .*at your limit until \S+ swap at 5h 5%, week 6% left acct2 .*at your limit until \S+ swap at 5h 7% left acct3", status), status)
+for words in (["manual", "setlimitquota"], ["fix", "1", "setlimitquota"]):
+    tool.Chosen.manual, tool.Chosen.start_option, tool.Chosen.start_account, tool.Chosen.limits_menu = False, "", "", False
+    check(f"refused: {' '.join(words)}", "does not go with" in said(tool.main, words))
+tool.Chosen.manual, tool.Chosen.start_option, tool.Chosen.start_account, tool.Chosen.limits_menu = False, "", "", False
+
+pool.RUN, inside = "r7", {"CLAUDEFULLPOOL_RUN_ID": "r7", "CLAUDEFULLPOOL_EARLY": "1", "CLAUDEFULLPOOL_LIMITS": "1"}
+win.write_text(pool.state("runs", "r7.claude"), str(os.getpid()))
+handoff, step = Path(pool.state("handoff", "r7.json")), {"hook_event_name": "PostToolBatch", "session_id": SID, "cwd": "x"}
+usage(1, 94), usage(2, 30)
+eq("a step of the work, 6% left: goes on", (run_hook("tool-batch", step, **inside), handoff.exists()), ("", False))
+usage(1, 96)
+eq("… 4% left, with fix: goes on too", (run_hook("tool-batch", step, **{**inside, "CLAUDEFULLPOOL_LIMITS": ""}), handoff.exists()), ("", False))
+run_hook("tool-batch", {**step, "agent_id": "a1"}, **inside)
+eq("… not while a sub-agent is at work", (run_hook("tool-batch", step, **inside), handoff.exists()), ("", False))
+run_hook("tool-batch", {**step, "agent_id": "a1", "hook_event_name": "SubagentStop"}, **inside)
+text = run_hook("tool-batch", step, **inside)
+eq("… 4% left: Claude ends its turn", json.loads(text or "{}"), {"continue": False, "stopReason": "acct1 reached the limit you set (5h 4% left)."})
+data = win.read_json(str(handoff))
+eq("… and is closed as soon as it has done that", [data.get(key) for key in ("reason", "from", "session_id", "delay")], ["mylimit", "acct1", SID, "idle"])
+check("… the log says why", "acct1 reached the limit you set (5h 4% left) — going on with acct2" in win.read_text(pool.state("pool.log")))
+handoff.unlink()
+hook.RUN, hook.EARLY, real_sleep, hook.time.sleep = "r7", "1", time.sleep, lambda seconds: None
+real_claude, pool.our_claude = pool.our_claude, os.getpid
+
+
+def next_message(tasks=()):
+    """A turn has ended, with these things in the background, and the user sends a message: why does it go to another account?"""
+    said(hook.stop, {"session_id": SID, "background_tasks": [{"type": kind} for kind in tasks]})
+    said(hook.prompt, {"session_id": SID, "prompt": "next", "cwd": "x"})
+    data = win.read_json(str(handoff))
+    win.remove(str(handoff))
+    return data.get("reason")
+
+
+eq("the next message goes to another account", next_message(), "mylimit")
+eq("… also while commands run", next_message(["shell", "monitor"]), "mylimit")
+eq("… but not while a sub-agent works", next_message(["shell", "subagent"]), None)
+limits("acct1 3 0")
+eq("the user has set 3%: the 95% rule does not count for this account", next_message(), None)
+limits("acct1 0 3")
+eq("only a weekly limit: the 95% rule still counts", next_message(), "early")
+eq("… but not while a command runs", next_message(["shell"]), None)
+hook.time.sleep, hook.RUN, hook.EARLY, pool.our_claude = real_sleep, "", None, real_claude
+for words in (["list"], ["2", "7", "0"], ["reset"]):
+    codes = []
+    said(lambda: codes.append(tool.main(["setlimitquota", *words])))
+    eq(f"exit code 0: setlimitquota {' '.join(words)}", codes, [0])
+check("setlimitquota reset", not os.path.exists(pool.state("quota-limits")))
+del os.environ["CLAUDEFULLPOOL_LIMITS"], os.environ["CLAUDEFULLPOOL_NO_LIMIT"]
+
+section("Commands that go on when the account is changed")
+sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(99)"])
+(T / "tasks").mkdir()
+kept = {"process": sleeper.pid, "started": win.started(sleeper.pid), "output": r"C:\tasks\a.output", "text": "python train.py"}
+win.write_json(pool.state("runs", "r8.commands"), {"commands": [kept, {**kept, "started": 5}]})
+eq("kept: only the same process, not another one with its number", pool.kept_commands("r8"), [kept])
+note = pool.commands_note("r8")
+check("the note for the next Claude", all(part in note for part in (f"process {sleeper.pid}: python train.py", r"output: C:\tasks\a.output", f"Wait-Process -Id {sleeper.pid}", f"taskkill -PID {sleeper.pid} -T -F")), note)
+eq("a family without one of its members", (sleeper.pid in win.family(os.getpid()), sleeper.pid in win.family(os.getpid(), [sleeper.pid])), (True, False))
+win.stop_tree(sleeper.pid)
+sleeper.wait()
+eq("ended: no longer kept, no note", (pool.kept_commands("r8"), pool.commands_note("r8")), ([], ""))
+real_about = win.about
+BASH = r'''"C:\Program Files\Git\bin\bash.exe" -c "source /c/x.sh 2>/dev/null || true && export TEMP='C:\T' TMP='C:\T' && \builtin shopt -u extglob 2>/dev/null || true && {} && { case ${PWD-} in /?|/?/*) false;; esac && pwd -PW 2>/dev/null >| '/c/T/claude-1-cwd' || pwd -P >| '/c/T/claude-1-cwd'; }"'''
+for line, expected in ((BASH.replace("{}", r"""{ eval 'echo '\"'\"'a b'\"'\"' && python \"t.py\"' < /dev/null; }""", 1), """echo 'a b' && python "t.py\""""),
+                       (BASH.replace("{}", "{ eval 'python t.py < in.txt | tee '\\\"'\\\"'my log'\\\"'\\\"''; }", 1), "python t.py < in.txt | tee 'my log'"),
+                       ("pwsh.exe -Command $__claudeCodeScript", "python.exe t.py")):
+    win.about = lambda process: (line if process == 1 else r"\??\C:\Windows\system32\conhost.exe 0x4" if process == 2 else "python.exe t.py", "")
+    eq(f"what a command runs: {expected}", pool.command_text([1, 2, 3]), expected)
+win.about = real_about
+own = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(9)"], stdout=open(T / "tasks/b.output", "w"))
+time.sleep(0.3)
+line, output = win.about(own.pid)
+eq("the command line and the output file of a process", ("time.sleep(9)" in line, output.replace("\\", "/").endswith("tasks/b.output")), (True, True))
+own.kill()
+
 section("Was a turn cut off?")
 
 
@@ -363,7 +481,7 @@ def hooks(n):
 
 eq("the hooks are there, and your own too", (sorted(hooks(1)), hooks(1)["PreToolUse"]), (sorted([*tool.EVENTS, "PreToolUse"]), [own]))
 said(tool.cmd_setup)
-eq("setup again: nothing is doubled", [len(entries) for entries in hooks(2).values()], [1, 1, 1, 1])
+eq("setup again: nothing is doubled", [len(entries) for entries in hooks(2).values()], [1] * 6)
 check("the command, for PowerShell and for Git Bash", all((HOME / ".local/bin" / name).exists() for name in ("claudefullpool.cmd", "claudefullpool")))
 check("… belongs to this copy", win.is_our_command("claudefullpool", tool.SCRIPT) and not win.is_our_command("claudefullpool", tool.SCRIPT.replace("claudefullpool.py", "other.py")))
 for line, ours in (("C:/P/python.exe -X utf8 -I C:/Users/J_RG~1/AI-CLI~1/windows/CLAUDE~1/hook.py statusline", True), ("claudefullpool statusline", True), ("my-own/hook.py statusline", False)):
@@ -430,6 +548,11 @@ eq("1,2 startwith 2 resume", chosen("1,2", "startwith", "2", "resume"), (["--res
 eq("1,2 resume startwith 2", chosen("1,2", "resume", "startwith", "2"), (["--resume"], ["acct1", "acct2"], False, "acct2"))
 eq("resume with an ID and flags", chosen("resume", "1,2", "startwith", "2", "abc", "--model", "sonnet"),
    (["--resume", "abc", "--model", "sonnet"], ["acct1", "acct2"], False, "acct2"))
+for words, rest in ((("1,2", "startwith", "2", "resume", "setlimitquota"), ["--resume"]), (("setlimitquota", "1,2", "startwith", "2", "resume"), ["--resume"]),
+                    (("resume", "1,2", "setlimitquota", "startwith", "2", "abc"), ["--resume", "abc"]), (("1,2", "startwith", "2", "continue", "setlimitquota"), ["--continue"])):
+    tool.Chosen.limits_menu = False
+    eq(" ".join(words), (chosen(*words), tool.Chosen.limits_menu), ((rest, ["acct1", "acct2"], False, "acct2"), True))
+tool.Chosen.limits_menu = False
 eq("leave the prompt after the ID alone", chosen("resume", "abc", "startwith", "2"), (["--resume", "abc", "startwith", "2"], [], False, ""))
 eq("startwith keeps manual", chosen("manual", "startwith", "2", "continue"), (["--continue"], [], True, "acct2"))
 eq("resume hint with startwith", tool.resume_hint(SID), f"claudefullpool startwith 2 manual resume {SID}")

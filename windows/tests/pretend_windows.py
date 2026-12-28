@@ -128,8 +128,35 @@ def no_key(*_):
     raise FileNotFoundError("nothing is set in the pretended registry")
 
 
-class LongPaths:
-    r"""Only Windows knows the form \\?\C:\... for long paths: when win.py is loaded, it learns to do without."""
+def about_process(process):
+    try:
+        with open(f"/proc/{process}/cmdline", encoding="utf-8", errors="replace") as file:
+            line = file.read().replace("\0", " ").strip()
+        output = os.readlink(f"/proc/{process}/fd/1")
+    except OSError:
+        return "", ""
+    return line, output if os.path.isfile(output) else ""
+
+
+class Leash:
+    """A job of Windows ends its processes when the program that made it has ended. Here a small shell waits for that."""
+
+    def __init__(self):
+        self.guards = []
+
+    def hold(self, process):
+        script = "while kill -0 $0; do sleep 0.1; done 2>/dev/null; kill -9 $1 2>/dev/null"
+        self.guards.append(subprocess.Popen(["setsid", "sh", "-c", script, str(os.getpid()), str(process)],
+                                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+
+    def let_go(self):
+        for guard in self.guards:
+            guard.kill()
+
+
+class OnLinux:
+    r"""When win.py is loaded, it learns to do without what only Windows knows: the form \\?\C:\... for long paths,
+    the memory of another process, and jobs."""
 
     def find_spec(self, name, *_):
         if name != "win":
@@ -140,19 +167,21 @@ class LongPaths:
 
         def load_and_change(module):
             load(module)
-            module.long_path = str
+            module.long_path, module.about, module.Leash = str, about_process, Leash
         spec.loader.exec_module = load_and_change
         return spec
 
 
-sys.meta_path.insert(0, LongPaths())
+sys.meta_path.insert(0, OnLinux())
 ctypes.WinDLL = lambda *_, **__: types.SimpleNamespace(
     OpenProcess=OpenProcess, CloseHandle=lambda handle: 1, GetExitCodeProcess=GetExitCodeProcess, GetProcessTimes=GetProcessTimes,
     TerminateProcess=TerminateProcess, CreateToolhelp32Snapshot=CreateToolhelp32Snapshot,
     Process32FirstW=lambda *words: Process32NextW(*words), Process32NextW=Process32NextW,
     GetStdHandle=lambda which: which, GetConsoleMode=GetConsoleMode, SetConsoleMode=SetConsoleMode,
     CreateFileW=lambda *_: 1, GetConsoleScreenBufferInfo=GetConsoleScreenBufferInfo, ReadConsoleOutputCharacterW=ReadConsoleOutputCharacterW,
-    FlushConsoleInputBuffer=lambda which: termios.tcflush(FD[which], termios.TCIFLUSH) or 1, GetShortPathNameW=GetShortPathNameW)
+    FlushConsoleInputBuffer=lambda which: termios.tcflush(FD[which], termios.TCIFLUSH) or 1, GetShortPathNameW=GetShortPathNameW,
+    **{name: types.SimpleNamespace() for name in ("GetCurrentProcess", "ReadProcessMemory", "DuplicateHandle", "GetFileType",
+       "GetFinalPathNameByHandleW", "CreateJobObjectW", "SetInformationJobObject", "AssignProcessToJobObject", "NtQueryInformationProcess")})
 sys.modules["msvcrt"] = types.SimpleNamespace(
     LK_NBLCK=2, locking=locking, kbhit=lambda: bool(select.select([0], [], [], 0)[0]), getwch=lambda: os.read(0, 1).decode(errors="replace"))
 sys.modules["_winapi"] = types.SimpleNamespace(CreateJunction=lambda target, link: os.symlink(target, link))

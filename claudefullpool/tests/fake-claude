@@ -9,6 +9,7 @@
 #   stop 96 — a turn ends normally with 96% used, then the user sends $FAKE_MESSAGE, then waits
 #   stop 96 background — the same, but something still runs in the background
 #   stop 96 clear — the same, but the user has started a new conversation (/clear)
+#   step 96 90 — one step of the work is done (PostToolBatch hook), with 96% of the 5-hour quota and 90% of the week used, then waits
 #   work busy — waits in the middle of a turn: the user's message has no answer yet ("work idle": taken back with Esc)
 #   wait   — just waits (for "claudefullpool switch")
 #   quit   — exits normally
@@ -62,6 +63,11 @@ case "$action" in
   login)
     printf '{"hook_event_name":"StopFailure","error":"authentication_failed","session_id":"%s","cwd":"%s","last_assistant_message":"Please run /login"}' "$sid" "$PWD" \
       | "$hooks/stop-failure.sh" ;;
+  step)
+    printf '{"rate_limits":{"five_hour":{"used_percentage":%s,"resets_at":%s},"seven_day":{"used_percentage":%s,"resets_at":%s}}}' \
+      "$number" $(( $(date +%s) + 3600 )) "${more:-10}" $(( $(date +%s) + 90000 )) | "$hooks/statusline.sh" >/dev/null
+    printf '{"session_id":"%s","cwd":"%s","permission_mode":"bypassPermissions","hook_event_name":"PostToolBatch","tool_calls":[]}' "$sid" "$PWD" \
+      | "$hooks/tool-batch.sh" > "$FAKE_DIR/step-hook" ;;
   stop)
     tasks='[]'; [ "$more" != background ] || tasks='[{"id": "b1", "type": "shell", "status": "running"}]'
     printf '{"hook_event_name":"Stop","session_id":"%s","cwd":"%s","stop_hook_active":false,"background_tasks":%s,"session_crons":[]}' "$sid" "$PWD" "$tasks" \
@@ -75,6 +81,6 @@ case "$action" in
     echo "$FAKE_MESSAGE" > "$FAKE_DIR/answered-here" ;;
 esac
 case "$action" in
-  limit|limitnow|login|stop|work|wait) sleep "${FAKE_WAIT:-20}" & SLEEPER=$!; wait "$SLEEPER" ;;
+  limit|limitnow|login|step|stop|work|wait) sleep "${FAKE_WAIT:-20}" & SLEEPER=$!; wait "$SLEEPER" ;;
 esac
 exit 0

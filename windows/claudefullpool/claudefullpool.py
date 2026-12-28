@@ -5,6 +5,7 @@ conversation continues on the next best account. It never uses an API key.
 The Linux version of this file is ../../claudefullpool/claudefullpool.
 """
 import errno
+import glob
 import json
 import os
 import re
@@ -22,6 +23,7 @@ if __name__ == "__main__":
     GENERATION = pool_security.guard(sys.argv[1:], windows=True)
 import pool  # noqa: E402
 import accounts  # noqa: E402
+import quota_limits  # noqa: E402
 import update  # noqa: E402
 import win  # noqa: E402
 from pool import ACCOUNTS, HERE, Usage, clock, config_file, full_name, short, span, state  # noqa: E402
@@ -37,6 +39,7 @@ B, D, RED, GRN, YEL, CYN, N = (("\033[1m", "\033[2m", "\033[31m", "\033[32m", "\
                                if COLOR else ("",) * 7)
 OK, BAD, WRN = f"{GRN}{TICK}{N}", f"{RED}{CROSS}{N}", f"{YEL}!{N}"
 LINE = f"{B}{'─' * 60}{N}"
+LEASH = win.Leash()                                 # Claude's commands that went on when the account was changed
 
 
 class Chosen:
@@ -46,6 +49,7 @@ class Chosen:
     start_option = ""           # "fix" also disables switching before the real limit
     accounts = []               # only these
     manual = False              # ask at a limit
+    limits_menu = False         # "setlimitquota": show the menu with the quota limits before the start
 
 
 def say(text=""):
@@ -198,7 +202,51 @@ def live_runs():
 
 
 def forget_run(run):
-    win.remove(*(state("runs", f"{run}.{kind}") for kind in ("json", "done", "effort", "claude")), state("handoff", f"{run}.json"))
+    win.remove(*(state("runs", f"{run}.{kind}") for kind in ("json", "done", "effort", "claude", "commands")), state("handoff", f"{run}.json"),
+               *glob.glob(glob.escape(state("runs", f"{run}.agent-")) + "*"))
+
+
+def close_claude(claude):
+    """End Claude for a change of the account, but not the commands that it runs, like a training of many hours: they go on, and
+    hook.py tells the next Claude about them. They belong to this window now, and end with it."""
+    commands = pool.running_commands(claude)
+    win.stop_tree(claude, spare=[process for process, _ in commands])
+    if not commands:
+        return
+    time.sleep(0.3)
+    kept = pool.kept_commands(pool.RUN)
+    for process, output in commands:
+        if family := win.family(process):
+            kept.append({"process": process, "started": family[process], "output": output, "text": pool.command_text(family)})
+        for member in family:
+            LEASH.hold(member)
+    win.write_json(state("runs", f"{pool.RUN}.commands"), {"commands": kept})
+
+
+def leave_commands(ask):
+    """Claude is closed for good: what about its commands that went on when the account was changed?"""
+    kept = pool.kept_commands(pool.RUN)
+    if not kept:
+        return
+    if ask and win.can_ask() and not pool_security.stopped(GENERATION):
+        warn("Claude started this, and it is still running:")
+        for command in kept:
+            tell(f"    {command['text']}")
+        win.forget_keys()
+        print("  Stop it now? [y/N] ", end="", file=sys.stderr, flush=True)
+        try:
+            answer = input().strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            tell()
+            answer = ""
+        if answer not in ("y", "yes"):
+            LEASH.let_go()
+            for command in kept:
+                info(f"It goes on. Stop it with:  {pool.STOP.format(command['process'])}")
+                info(f"  Its output:  {command['output']}")
+            return
+    for command in kept:
+        win.stop_tree(command["process"])
 
 
 def run_claude(account, words):
@@ -218,7 +266,10 @@ def run_claude(account, words):
         except OSError as error:                        # a damaged file, or a virus scanner blocks it
             die(f"Claude Code does not start: {error}\n  {CLAUDE}")
         win.write_text(state("runs", f"{pool.RUN}.claude"), str(process.pid))
-        close_at = closed = None
+        close_at = closed = asked = None
+
+        def status():                                   # busy, idle, shell (idle, but a command runs) or waiting
+            return read_json(os.path.join(folder, "sessions", f"{process.pid}.json")).get("status")
         while True:
             try:
                 code = process.wait(0.1)
@@ -229,11 +280,15 @@ def run_claude(account, words):
                 win.stop_tree(process.pid)
                 closed = True
             if close_at is None and os.path.exists(handoff):
-                close_at = time.time() + (read_json(handoff).get("delay") or 0)
+                asked, delay = asked or time.time(), read_json(handoff).get("delay") or 0
+                if delay == "idle":                     # as soon as Claude has ended its turn
+                    if status() == "busy" and time.time() - asked < 5:
+                        continue
+                    delay = 0.5
+                close_at = time.time() + delay
             if close_at is not None and not closed and time.time() >= close_at:
-                status = read_json(os.path.join(folder, "sessions", f"{process.pid}.json")).get("status")     # busy, idle or waiting
-                win.write_json(handoff, {**read_json(handoff), "status": status, "mode": mode_on_screen()})
-                win.stop_tree(process.pid)
+                win.write_json(handoff, {**read_json(handoff), "status": status(), "mode": mode_on_screen()})
+                close_claude(process.pid)
                 closed = True
     finally:
         signal.signal(signal.SIGINT, interrupt)
@@ -263,7 +318,9 @@ def problem_text(account, why):
         until = pool.limited(account)[0]
         return f"{account} reached its usage limit" + (f" (free again about {clock(until)})" if until else "")
     return {"login": f"{account} is logged out. Log it in again later: claudefullpool login {short(account)}",
-            "early": f"{account} is almost used up"}.get(why, f"Leaving {account}, as you asked")
+            "early": f"{account} is almost used up",
+            "mylimit": f"{account} reached the limit you set ({Usage(account).reached(pool.limit_of(account))})".replace(" ()", ""),
+            }.get(why, f"Leaving {account}, as you asked")
 
 
 def announce_switch(leaving, why, to):
@@ -322,6 +379,7 @@ def stand_by(only, session, leaving):
     single = only or (Chosen.accounts[0] if len(Chosen.accounts) == 1 else "")
     with win.Wait() as wait:
         while True:
+            limits = pool.LIMITS.stamp()        # new limits: look again at once
             account, until = next_free(only)
             if account:
                 break
@@ -331,8 +389,11 @@ def stand_by(only, session, leaving):
                     save_run(session, leaving, waiting=True)
                 clear_line()
                 if until:
-                    info(f"{f'{single} is' if single else 'All accounts are'} used up. Standing by until about {B}{clock(until)}{N}, "
-                         f"then this {then} by itself — Ctrl+C to quit.")
+                    own_limit = any(map(pool.at_limit, [only] if only else filter(pool.in_group, ACCOUNTS)))
+                    info(f"{f'{single} is' if single else 'All accounts are'} used up{' or at the limit you set' if own_limit else ''}. "
+                         f"Standing by until about {B}{clock(until)}{N}, then this {then} by itself — Ctrl+C to quit.")
+                    if own_limit:
+                        info("To go on sooner, change the limits in another terminal:  claudefullpool setlimitquota")
                     pool.log(f"WAIT   until about {clock(until)}  run={pool.RUN}")
                 else:
                     info(f"No account can be used right now. Checking again and again; then this {then} by itself — Ctrl+C to quit.")
@@ -341,7 +402,7 @@ def stand_by(only, session, leaving):
                     if pool.limited(name)[1] == "login":
                         warn(f"{name} is logged out. Log it in again in another terminal: claudefullpool login {short(name)}")
             look_again = time.time() + pool.number(pool.WAIT_POLL, 30)
-            while not os.path.exists(handoff) and time.time() < min(look_again, until or look_again):
+            while not os.path.exists(handoff) and time.time() < min(look_again, until or look_again) and pool.LIMITS.stamp() == limits:
                 if COLOR and until:
                     print(f"\r  standing by… {span(until - time.time())} to go   ", end="", file=sys.stderr, flush=True)
                 pool_security.check(GENERATION)
@@ -428,6 +489,8 @@ def run(words):
             "(Inside Claude you can use:  ! claudefullpool status  /  log  /  switch)")
     need_claude()
     check_accounts()
+    if Chosen.limits_menu and not quota_limits.command("claudefullpool", [], pool.ORDER, account_rows(), Chosen.accounts, starts=True):
+        return 0
     if pool.YOLO == "1" and yolo_problem():
         warn(f"Yolo mode does not work here: {yolo_problem()}")
     clean_env()
@@ -436,10 +499,13 @@ def run(words):
 
     pool.RUN = f"{datetime.now():%Y%m%d-%H%M%S}-{os.getpid()}"
     mode = "manual" if Chosen.manual else "fixed" if Chosen.start_option == "fix" else "auto"
-    early = mode == "auto" and not script and pool.SWITCH_AT.isdecimal()       # move before the real limit is reached (hook.py)
+    early = mode == "auto" and not script               # move before the real limit is reached (hook.py)
     os.environ.update(CLAUDEFULLPOOL_RUN_ID=pool.RUN, CLAUDEFULLPOOL_EARLY="1" if early else "",
+                      CLAUDEFULLPOOL_LIMITS="1" if mode == "auto" else "", CLAUDEFULLPOOL_NO_LIMIT="",         # see pool.limit_of()
                       CLAUDEFULLPOOL_MODE=mode + (" · " + "+".join(Chosen.accounts) if Chosen.accounts else ""),
                       CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG="1")      # else Claude asks "This session belongs to another account"
+    if not Chosen.limits_menu:
+        limits_note()
     folder = conversation_folder(words[1]) if words[:1] == ["--resume"] and len(words) > 1 else ""
     if folder and os.path.isdir(folder) and pool.full_path(folder) != pool.full_path(os.getcwd()):
         os.chdir(folder)
@@ -450,8 +516,19 @@ def run(words):
     try:
         return play(words, script)
     finally:
+        leave_commands(ask=not script)
         forget_run(pool.RUN)
         win.remove(*(state("claims", f"{pool.ORDER.profile(name)}.{os.getpid()}") for name in ACCOUNTS))
+
+
+def limits_note():
+    """One line at the start, if the user has set limits."""
+    limits = {name: quota_limits.words(pool.LIMITS.of(pool.ORDER.profile(name))) for name in filter(pool.in_group, ACCOUNTS)}
+    text = " · ".join(f"{name} {limit}" for name, limit in limits.items() if limit)
+    if text and os.environ["CLAUDEFULLPOOL_LIMITS"]:
+        info(f"Swaps when this much is left:  {text}   {D}(change it: claudefullpool setlimitquota){N}")
+    elif text:
+        info(f'Your quota limits ({text}) do not count here: "{Chosen.start_option or "manual"}" goes on until the quota is finished.')
 
 
 def play(words, script):
@@ -461,21 +538,28 @@ def play(words, script):
     while True:
         pool_security.check(GENERATION)
         # 1) choose the account
+        os.environ["CLAUDEFULLPOOL_NO_LIMIT"] = ""
         if to:
             account, to = to, ""
             if problem := pool.account_problem(account):
                 die(f"{account} can't be used: {problem}")
             if until := pool.free_at(account):
+                reached = pool.at_limit(account)
                 if not session and Chosen.start_option == "startwith":
-                    warn(f"{account} is used up until about {clock(until)}.")
+                    warn(f"{account} is at the limit you set ({reached}), until about {clock(until)}." if reached else
+                         f"{account} is used up until about {clock(until)}.")
                     continue                    # choose another account in the group, or stand by
-                warn(f"{account} is used up until about {clock(until)} — starting it anyway, as you asked.")
+                if not reached:
+                    warn(f"{account} is used up until about {clock(until)} — starting it anyway, as you asked.")
             pool.claim(account)
         else:
             account = next_free(exclude=exclude)[0] or stand_by("", session, account)
             if not account:
                 return 130
         exclude = ""
+        if reached := pool.at_limit(account):   # only after "switch": it must not move away again at once
+            info(f"{account} is at the limit you set ({reached}). You asked for it, so now it is used until its quota is finished.")
+            os.environ["CLAUDEFULLPOOL_NO_LIMIT"] = account
 
         # 2) the options for Claude
         options = list(words)
@@ -514,9 +598,11 @@ def play(words, script):
                 continue
         else:
             exclude = leaving
-            if not message and pool.was_cut_off(session, move.get("status")):
+            if not message and (why == "mylimit" or pool.was_cut_off(session, move.get("status"))):
                 message = pool.CONTINUE_PROMPT
-        if announce_switch(leaving, why, to) and why != "early" and not countdown(session):
+            elif not message and pool.kept_commands(pool.RUN):
+                message = pool.WATCH_PROMPT
+        if announce_switch(leaving, why, to) and why not in ("early", "mylimit") and not countdown(session):
             return 130
 
 
@@ -555,8 +641,11 @@ def cmd_switch(words):
     session = os.environ.get("CLAUDE_CODE_SESSION_ID") if run == inside else ""
     session = session or data.get("session_id")
     if not to:
-        os.environ["CLAUDEFULLPOOL_ONLY"] = data.get("only") or ""
+        os.environ.update(CLAUDEFULLPOOL_ONLY=data.get("only") or "", CLAUDEFULLPOOL_NO_LIMIT="",
+                          CLAUDEFULLPOOL_LIMITS="1" if data["mode"].startswith("auto") else "")
         to = pool.pick_account(account)[0]
+        if not to and any(pool.at_limit(name) for name in filter(pool.in_group, ACCOUNTS) if name != account):
+            die("The other accounts are used up or at the limit you set. Nothing changed. You can still choose one, e.g. claudefullpool switch 2")
         if not to:
             die("No other account has quota left right now. Nothing changed.")
     elif to == account and not waiting:
@@ -573,6 +662,7 @@ def cmd_switch(words):
 # ============================== information ==============================
 
 def cmd_status():
+    os.environ.update(CLAUDEFULLPOOL_LIMITS="1", CLAUDEFULLPOOL_NO_LIMIT="")
     running, (best, _) = win.processes(), pool.pick_account()
     say(f"{B}Claude account pool{N}  {D}{datetime.now():%a %H:%M}{N}\n")
     say(f"  {D}{'ACCOUNT':<9} {'5H LEFT':<8} {'5H RESETS':<10} {'WEEK USED':<10} {'WINDOWS':<8} {'UPDATED':<10} STATUS{N}")
@@ -588,10 +678,14 @@ def cmd_status():
             status = f"{RED}{problem}{N}"
         elif until and pool.limited(name)[1] == "login":
             status = f"{RED}logged out{N} — claudefullpool login {short(name)}"
+        elif until and pool.at_limit(name):
+            status = f"{YEL}at your limit until {clock(until)}{N}"
         elif until:
             status = f"{RED}used up until {clock(until)}{N}"
         else:
             status = f"{GRN}ready  ← next{N}" if name == best else "ready"
+        if any(pool.limit_of(name)) and not problem:
+            status += f"  {D}swap at {quota_limits.words(pool.limit_of(name))} left{N}"
         resets = clock(usage.reset) if usage.used is not None and (usage.reset or 0) > time.time() else "-"
         updated = f"{span(time.time() - usage.updated)} ago" if usage.updated else "never"
         say(f"  {name:<9} {left:<8} {resets:<10} {week:<10} {pool.open_windows(folder, running):<8} {updated:<10} {status}")
@@ -710,7 +804,8 @@ def cmd_doctor():
 
 # ============================== hooks and the status bar ==============================
 
-EVENTS = {"StopFailure": "stop-failure", "Stop": "stop", "UserPromptSubmit": "prompt", "SessionStart": "session-start"}
+EVENTS = {"StopFailure": "stop-failure", "Stop": "stop", "UserPromptSubmit": "prompt", "SessionStart": "session-start",
+          "PostToolBatch": "tool-batch", "SubagentStop": "tool-batch"}
 
 
 def our_hook(event):
@@ -1092,6 +1187,12 @@ def cmd_login(words):
     return 0
 
 
+def account_rows():
+    """The logged-in accounts, as ../../common/ needs them"""
+    return [accounts.Account(name, login_email(folder), pool.is_default(folder)) for name, folder in ACCOUNTS.items()
+            if pool.account_problem(name) not in ("folder missing", "not logged in")]
+
+
 def cmd_accounts(words):
     def logout(name):
         need_claude()
@@ -1105,9 +1206,7 @@ def cmd_accounts(words):
         pool.log(f"LOGOUT {name} logged out")
         return True
 
-    rows = [accounts.Account(name, login_email(folder), pool.is_default(folder)) for name, folder in ACCOUNTS.items()
-            if pool.account_problem(name) not in ("folder missing", "not logged in")]
-    return accounts.manage("claudefullpool", words, pool.ORDER, rows, live_runs, logout)
+    return accounts.manage("claudefullpool", words, pool.ORDER, account_rows(), live_runs, logout)
 
 
 def cmd_add(words):
@@ -1167,18 +1266,29 @@ def main(words):
         return subprocess.call([sys.executable, "-X", "utf8", "-I", HOOK, "statusline"])
     if first == "update":
         return update.now()
-    if first not in QUIET and not INSIDE:           # everything that starts Claude first looks for a new version
+    only_limits = first == "setlimitquota" and quota_limits.direct(words[1:])           # without its menu
+    if first not in QUIET and not only_limits and not INSIDE:       # everything that starts Claude first looks for a new version
         update.at_start(SCRIPT, words, ask=not has_flag(words, "-p", "--print"))
     while words:
         if words[0] == "resume":
             if not Chosen.group and len(words) > 1 and "," in words[1] and is_group(words[1]):
                 set_group(words.pop(1))             # "resume 1,2"
-            if words[1:2] != ["startwith"]:
-                break
             # Parse "resume startwith N" like "startwith N resume", keeping the ID and flags in place.
-            words = ["startwith", words[2] if len(words) > 2 else "", "resume", *words[3:]]
+            if words[1:2] == ["startwith"]:
+                words = ["startwith", words[2] if len(words) > 2 else "", "resume", *words[3:]]
+            elif words[1:2] == ["setlimitquota"]:
+                words = ["setlimitquota", "resume", *words[2:]]
+            else:
+                break
+        elif words[:2] == ["continue", "setlimitquota"]:
+            words = ["setlimitquota", "continue", *words[2:]]
         if words[0] in ("manual", "switchoff", "switch-off", "ask"):
             Chosen.manual = True
+        elif words[0] == "setlimitquota":
+            if quota_limits.direct(words[1:]):
+                quota_limits.command("claudefullpool", words[1:], pool.ORDER, account_rows())
+                return 0
+            Chosen.limits_menu = True
         elif words[0] in ("startwith", "fix", "use"):
             if Chosen.start_account:
                 die("Choose a starting account only once.")
@@ -1201,6 +1311,9 @@ def main(words):
     word, rest = (words[0], words[1:]) if words else ("", [])
     if Chosen.start_account and not pool.in_group(Chosen.start_account):
         die(f"{Chosen.start_account} is not one of the accounts {Chosen.group}.")
+    if Chosen.limits_menu and (Chosen.manual or Chosen.start_option == "fix"):
+        die('"setlimitquota" swaps the accounts by itself, so it does not go with "manual" or "fix". '
+            "Use for example:  claudefullpool 1,2 startwith 1 setlimitquota")
     if word == "resume":
         return run(["--resume", *rest])             # no id = Claude's list of conversations
     if word == "continue":

@@ -18,6 +18,8 @@ CLAUDE_BIN="${CLAUDEFULLPOOL_CLAUDE_BIN:-$(command -v claude 2>/dev/null)}"
 MANUAL=0 ASK_CHOICE=""                      # "claudefullpool manual": ask at a limit
 START_ARG="" START_ACCT="" START_OPTION=""  # "startwith 1" or "fix 1" (also disables early switches)
 GROUP_ARG="" GROUP_TXT=""                   # "claudefullpool 1,2": only these accounts
+LIMITS_MENU=0                               # "setlimitquota": show the menu with the quota limits before the start
+CLAUDE_RUNS=0 LOCKED=0                      # is Claude open at this moment? Was the pool locked in the meantime?
 CLONE="$(dirname "$SELF")/.."               # the clone of https://github.com/VMatee/ai-cli-pool
 INSTALL="curl -fsSL https://raw.githubusercontent.com/VMatee/ai-cli-pool/main/install.sh | bash"
 
@@ -116,11 +118,11 @@ filter_args() {           # KEEP = the user's options minus the first prompt and
   done
 }
 
-as_it_was() {             # conversation -> KEEP gets the permission mode and the effort that were chosen in the window
-  local mode="" effort f x yolo=$YOLO
+as_it_was() {             # conversation [mode] -> KEEP gets the permission mode and the effort that were chosen in the window
+  local mode=$2 effort f x yolo=$YOLO
   local -a others=()
   f=$(transcript "$1")
-  [ -z "$f" ] || mode=$(grep -a '"type":"permission-mode"' "$f" | tail -n 1 | jq -r '.permissionMode // empty' 2>/dev/null)
+  [ -n "$mode" ] || [ -z "$f" ] || mode=$(grep -a '"type":"permission-mode"' "$f" | tail -n 1 | jq -r '.permissionMode // empty' 2>/dev/null)
   case "$mode" in
     plan|acceptEdits|auto|default|manual|dontAsk)       # the user left yolo mode, so Claude must not go on in it
       for x in "${KEEP[@]}"; do
@@ -136,16 +138,17 @@ as_it_was() {             # conversation -> KEEP gets the permission mode and th
   case "$effort" in low|medium|high|xhigh|max) KEEP+=(--effort "$effort") ;; esac
 }
 
-restore_terminal() {      # only needed if Claude had to be killed hard
+restore_terminal() {      # after a hard end of Claude: what it does itself at a normal one, and its input box goes away
   [ -t 0 ] && stty sane 2>/dev/null
-  [ -t 1 ] && printf '\e[?25h\e[?2004l\e[?1004l\e[?1000l\e[?1002l\e[?1003l\e[?1006l\e[<u\r\n'
+  [ -t 1 ] && printf '\e[?2026l\e7\e[?1049l\e[?1004l\e[>4m\e[<u\e[?2031l\e[?2004l\e(B\e[0m\e[?1016l\e[?1006l\e[?1003l\e[?1002l\e[?1000l\e[?7h\e[?25h\e7\e[r\e8\e]0;\a\r\e[J\r\n'
   return 0
 }
 
 hooks_ok() {              # config folder -> status bar + all hooks point at this claudefullpool, and yolo asks nothing
   jq -e --arg home "$POOL_HOME/hooks/" --arg yolo "$YOLO" '
     def has($ev): any((.hooks[$ev] // [])[] | (.hooks // [])[]; (.command // "") | contains($home));
-    ((.statusLine.command // "") | contains($home)) and has("Stop") and has("StopFailure") and has("SessionStart") and has("UserPromptSubmit")
+    ((.statusLine.command // "") | contains($home))
+    and all(has("Stop", "StopFailure", "SessionStart", "UserPromptSubmit", "PostToolBatch", "SubagentStop"); .)
     and ($yolo != "1" or .skipDangerousModePermissionPrompt == true)
   ' "$1/settings.json" >/dev/null 2>&1
 }
@@ -188,11 +191,11 @@ pick_and_claim() { pick_account "$1"; [ -z "$PICK" ] || claim_account "$PICK"; }
 check_pool_lock() {
   [ "${POOL_GENERATION:--}" = - ] && [ ! -e "$HOME/.ai-cli-pool/security.json" ] && return 0
   jq -e --arg id "$POOL_GENERATION" '.locked == false and .generation == $id' \
-    "$HOME/.ai-cli-pool/security.json" >/dev/null 2>&1 || die "AI CLI Pool locked. Use unlock, then resume."
+    "$HOME/.ai-cli-pool/security.json" >/dev/null 2>&1 || { LOCKED=1; die "AI CLI Pool locked. Use unlock, then resume."; }
 }
 
 run_claude() {            # account args...
-  local acct=$1 dir rc f
+  local acct=$1 dir rc f signal
   local -a launch=(python3 -I "$CLONE/common/claude_exec.py" "$POOL_GENERATION" "$CLAUDE_BIN")
   shift
   dir=$(account_dir "$acct")
@@ -200,15 +203,23 @@ run_claude() {            # account args...
   info "Starting Claude on ${B}$acct${N} — 5h left $(five_left)%  ${D}[$CLAUDEFULLPOOL_MODE]${N}"
   log_event "START  $acct  ($CLAUDEFULLPOOL_MODE)  run=$CLAUDEFULLPOOL_RUN_ID  folder=$(pretty_path "$PWD")"
   seed_trust "$acct" "$PWD"
+  rm -f "$STATE_DIR/runs/${CLAUDEFULLPOOL_RUN_ID:?}".{mode,keys,bar}
   trap ':' INT                                # Ctrl+C belongs to Claude while it runs
-  if is_default_dir "$dir"; then
-    env -u CLAUDE_CONFIG_DIR CLAUDEFULLPOOL_ACCOUNT="$acct" "${launch[@]}" "$@"
-  else
-    CLAUDE_CONFIG_DIR="$dir" CLAUDEFULLPOOL_ACCOUNT="$acct" "${launch[@]}" "$@"
-  fi
+  CLAUDE_RUNS=1
+  {                                           # after a hard end bash itself would write "Killed …" on the screen
+    if is_default_dir "$dir"; then
+      env -u CLAUDE_CONFIG_DIR CLAUDEFULLPOOL_ACCOUNT="$acct" "${launch[@]}" "$@" 2>&6 6>&-
+    else
+      CLAUDE_CONFIG_DIR="$dir" CLAUDEFULLPOOL_ACCOUNT="$acct" "${launch[@]}" "$@" 2>&6 6>&-
+    fi
+  } 6>&2 2>/dev/null
   rc=$?
+  CLAUDE_RUNS=0
   trap - INT
   [ "$rc" -ge 128 ] && restore_terminal
+  if [ "$rc" -gt 128 ] && [ ! -f "$STATE_DIR/handoff/$CLAUDEFULLPOOL_RUN_ID.json" ] && signal=$(kill -l "$rc" 2>/dev/null); then
+    case "$signal" in HUP|INT|TERM) ;; *) warn "Claude was ended by the signal $signal." ;; esac
+  fi
   f="$STATE_DIR/runs/$CLAUDEFULLPOOL_RUN_ID.json"
   LAST_SID=$(jq -r '.session_id // empty' "$f" 2>/dev/null)
   rm -f "$f"
@@ -222,6 +233,7 @@ problem_text() {          # account reason -> what happened, for the user
     limit)     lu=$(limited_until "$1"); echo "$1 reached its usage limit${lu:+ (free again about $(fmt_time "$lu"))}" ;;
     login)     echo "$1 is logged out. Log it in again later: claudefullpool login $(short "$1")" ;;
     early)     echo "$1 is almost used up" ;;
+    mylimit)   account_free_at "$1"; lu=$(limit_reached); echo "$1 reached the limit you set${lu:+ ($lu)}" ;;
     *)         echo "Leaving $1, as you asked" ;;
   esac
 }
@@ -268,18 +280,21 @@ save_run() {              # conversation account waiting(true|false) — "claude
 
 next_free() {             # [account] -> PICK = an account that can be used now, or PICK_WAIT_UNTIL = when
   if [ -z "$1" ]; then with_pick_lock pick_and_claim; return 0; fi
-  PICK="" PICK_WAIT_UNTIL=""
+  PICK="" PICK_WAIT_UNTIL="" PICK_AT_LIMIT=""
   [ -z "$(account_problem "$1")" ] || return 0
   account_free_at "$1"
   if [ -n "$FREE_AT" ]; then PICK_WAIT_UNTIL=$FREE_AT; else PICK=$1; fi
 }
 
+limits_stamp() { stat -c '%i %y' "$STATE_DIR/quota-limits" 2>/dev/null; }     # another text after every change of the limits
+
 stand_by() {              # [account] [conversation] — wait until an account (or only this one) can be used: PICK
-  local only=$1 sid=$2 told="" waited=0 what until out a hf="$STATE_DIR/handoff/$CLAUDEFULLPOOL_RUN_ID.json"
+  local only=$1 sid=$2 told="" waited=0 what until out a limits hf="$STATE_DIR/handoff/$CLAUDEFULLPOOL_RUN_ID.json"
   until=$([ -n "$sid" ] && echo "continues" || echo "starts")
   STOPPED=0
   trap 'STOPPED=1' INT
   while :; do
+    limits=$(limits_stamp)                    # new limits: look again at once
     next_free "$only"
     [ -z "$PICK" ] || break
     if [ "${PICK_WAIT_UNTIL:-none}" != "$told" ]; then
@@ -291,7 +306,8 @@ stand_by() {              # [account] [conversation] — wait until an account (
       done
       printf '\r%50s\r' ''
       if [ -n "$PICK_WAIT_UNTIL" ]; then
-        info "$what used up. Standing by until about ${B}$(fmt_time "$PICK_WAIT_UNTIL")${N}, then this $until by itself — Ctrl+C to quit."
+        info "$what used up${PICK_AT_LIMIT:+ or at the limit you set}. Standing by until about ${B}$(fmt_time "$PICK_WAIT_UNTIL")${N}, then this $until by itself — Ctrl+C to quit."
+        [ -z "$PICK_AT_LIMIT" ] || info "To go on sooner, change the limits in another terminal:  claudefullpool setlimitquota"
         log_event "WAIT   until about $(fmt_time "$PICK_WAIT_UNTIL")  run=$CLAUDEFULLPOOL_RUN_ID"
       else
         info "No account can be used right now. Checking again and again; then this $until by itself — Ctrl+C to quit."
@@ -300,7 +316,7 @@ stand_by() {              # [account] [conversation] — wait until an account (
       [ -z "$out" ] || warn "$out is logged out. Log it in again in another terminal: claudefullpool login $(short "$out")"
     fi
     waited=0
-    while [ "$STOPPED" = 0 ] && [ ! -f "$hf" ] && [ "$waited" -lt "$WAIT_POLL" ] && [ "$EPOCHSECONDS" -lt "${PICK_WAIT_UNTIL:-9999999999}" ]; do
+    while [ "$STOPPED" = 0 ] && [ ! -f "$hf" ] && [ "$waited" -lt "$WAIT_POLL" ] && [ "$EPOCHSECONDS" -lt "${PICK_WAIT_UNTIL:-9999999999}" ] && [ "$(limits_stamp)" = "$limits" ]; do
       if [ -t 1 ] && [ -n "$PICK_WAIT_UNTIL" ]; then printf '\r  standing by… %s to go   ' "$(fmt_dur $((PICK_WAIT_UNTIL - EPOCHSECONDS)))"; fi
       sleep 1
       check_pool_lock
@@ -389,8 +405,31 @@ ask_what_to_do() {        # from reason conversation -> ASK_CHOICE = switch | wa
   log_event "ASK    $from: $reason — you chose: $ASK_CHOICE"
 }
 
+leave_commands() {        # Claude is closed for good: what about its commands that went on when the account was changed?
+  local kept pid out ans="" signal
+  kept=$(kept_commands "$CLAUDEFULLPOOL_RUN_ID")
+  [ -n "$kept" ] || return 0
+  if [ "$LOCKED$CLAUDE_RUNS" = 00 ] && [ -z "${CLAUDEFULLPOOL_PRINT_MODE:-}" ] && [ -t 0 ] && [ -t 2 ]; then
+    warn "Claude started this, and it is still running:"
+    while read -r pid out; do printf '    %s\n' "$(command_text "$pid")" >&2; done <<<"$kept"
+    flush_input
+    read -r -p "  Stop it now? [y/N] " ans || echo >&2
+    case "${ans,,}" in
+      y|yes) ;;
+      *) while read -r pid out; do info "It goes on. Stop it with:  pkill -s $pid"; info "  Its output:  $out"; done <<<"$kept"
+         return 0 ;;
+    esac
+  fi
+  for signal in TERM KILL; do                 # nobody to ask: the window was closed, and Claude itself ends its commands then
+    while read -r pid out; do pkill "-$signal" -s "$pid"; done <<<"$kept"
+    for _ in $(seq 1 30); do [ -n "$(kept_commands "$CLAUDEFULLPOOL_RUN_ID")" ] || return 0; sleep 0.1; done
+  done
+}
+
 run_cleanup() {
-  rm -f "$STATE_DIR/runs/$CLAUDEFULLPOOL_RUN_ID".{json,done,effort} "$STATE_DIR/handoff/$CLAUDEFULLPOOL_RUN_ID.json" 2>/dev/null
+  leave_commands
+  rm -f "$STATE_DIR/runs/$CLAUDEFULLPOOL_RUN_ID".agent-* 2>/dev/null
+  rm -f "$STATE_DIR/runs/$CLAUDEFULLPOOL_RUN_ID".{json,done,effort,commands,mode,keys,bar} "$STATE_DIR/handoff/$CLAUDEFULLPOOL_RUN_ID.json" 2>/dev/null
   rm -f "$STATE_DIR"/claims/*."$$" 2>/dev/null
   return 0
 }
@@ -416,9 +455,31 @@ check_accounts() {        # stop if none of the chosen accounts can be used; say
   die "No account can be used. Check them with:  claudefullpool doctor"
 }
 
+limits_menu() {           # start? arguments of "setlimitquota"... — see common/quota_limits.py
+  command -v python3 >/dev/null || die "The menu needs Python 3.9 or newer. Run the installer again."
+  python3 -I "$CLONE/common/quota_limits.py" "$SELF" "$STATE_DIR" "$1" "$CLAUDEFULLPOOL_ONLY" "${@:2}"
+}
+
+direct_limits() {         # the words after "setlimitquota": do they already say it all? ("list", "reset", "1 5 6")
+  case "${1:-}" in list|reset) return 0 ;; esac
+  [[ "${2:-}" =~ ^[0-9]+%?$ ]]
+}
+
+limits_note() {           # one line at the start, if the user has set limits
+  local a text=""
+  for a in "${ACC_NAMES[@]}"; do
+    in_group "$a" || continue
+    CLAUDEFULLPOOL_LIMITS=1 read_limits "$a"
+    ! has_limit || text+="${text:+ · }$a $(limit_text)"
+  done
+  [ -n "$text" ] || return 0
+  if [ -n "$CLAUDEFULLPOOL_LIMITS" ]; then info "Swaps when this much is left:  $text   ${D}(change it: claudefullpool setlimitquota)${N}"
+  else info "Your quota limits ($text) do not count here: \"${START_OPTION:-manual}\" goes on until the quota is finished."; fi
+}
+
 cmd_run() {               # claude-args...
   local -a user_args=("$@") args=()
-  local acct="" to="$START_ACCT" resume_sid="" reason="" from="" status="" exclude="" message="" rc=0 hf problem folder
+  local acct="" to="$START_ACCT" resume_sid="" reason="" from="" status="" mode="" exclude="" message="" rc=0 hf problem folder
 
   if [ -n "${CLAUDECODE:-}" ] && ! has_flag -p "${user_args[@]}" && ! has_flag --print "${user_args[@]}"; then
     die "Start claudefullpool from a normal terminal window, not inside Claude. (Inside Claude you can use:  ! claudefullpool status  /  log  /  switch)"
@@ -429,6 +490,10 @@ cmd_run() {               # claude-args...
   flock -sn 7 || die "Account numbers are changing in another terminal. Try again in a moment."
   load_accounts
   check_accounts
+  if [ "$LIMITS_MENU" = 1 ]; then
+    limits_menu 1; rc=$?
+    case "$rc" in 0) ;; 3) return 0 ;; *) return "$rc" ;; esac    # 3 = only saved
+  fi
   if [ "$YOLO" = 1 ]; then
     problem=$(yolo_problem)
     [ -z "$problem" ] || [ "$EUID" -ne 0 ] || die "Yolo mode does not work here: $problem. (Or set YOLO=0 in $(pretty_path "$CONF_FILE").)"
@@ -447,10 +512,13 @@ cmd_run() {               # claude-args...
   [ "$MANUAL" = 0 ] || CLAUDEFULLPOOL_MODE="manual"
   [ -n "$GROUP_TXT" ] && CLAUDEFULLPOOL_MODE+=" · $GROUP_TXT"
   if has_flag -p "${user_args[@]}" || has_flag --print "${user_args[@]}"; then export CLAUDEFULLPOOL_PRINT_MODE=1; fi
-  export CLAUDEFULLPOOL_EARLY=""             # 1 = move before the real limit is reached (hooks/prompt.sh)
-  if [ "$START_OPTION" != fix ] && [ "$MANUAL" = 0 ] && [ -z "${CLAUDEFULLPOOL_PRINT_MODE:-}" ] && [[ "$SWITCH_AT" =~ ^[0-9]+$ ]]; then
-    CLAUDEFULLPOOL_EARLY=1
+  export CLAUDEFULLPOOL_LIMITS="" CLAUDEFULLPOOL_NO_LIMIT=""      # see read_limits
+  export CLAUDEFULLPOOL_EARLY=""             # 1 = move before the real limit is reached (hooks/prompt.sh, tool-batch.sh)
+  if [ "$START_OPTION" != fix ] && [ "$MANUAL" = 0 ]; then
+    CLAUDEFULLPOOL_LIMITS=1
+    [ -n "${CLAUDEFULLPOOL_PRINT_MODE:-}" ] || CLAUDEFULLPOOL_EARLY=1
   fi
+  [ "$LIMITS_MENU" = 1 ] || limits_note
   trap run_cleanup EXIT
 
   if [ "${user_args[0]:-}" = --resume ] && folder=$(conversation_folder "${user_args[1]:-}") && [ -d "$folder" ] \
@@ -464,16 +532,18 @@ cmd_run() {               # claude-args...
   while :; do
     check_pool_lock
     # 1) choose the account
+    CLAUDEFULLPOOL_NO_LIMIT=""
     if [ -n "$to" ]; then
       acct=$to; to=""
       problem=$(account_problem "$acct")
       [ -z "$problem" ] || die "$acct can't be used: $problem"
       account_free_at "$acct"
       if [ -n "$FREE_AT" ] && [ -z "$resume_sid" ] && [ "$START_OPTION" = startwith ]; then
-        warn "$acct is used up until about $(fmt_time "$FREE_AT")."
+        if [ -n "$AT_LIMIT" ]; then warn "$acct is at the limit you set ($(limit_reached)), until about $(fmt_time "$FREE_AT")."
+        else warn "$acct is used up until about $(fmt_time "$FREE_AT")."; fi
         continue                            # choose another account in the group, or stand by
       fi
-      [ -z "$FREE_AT" ] || warn "$acct is used up until about $(fmt_time "$FREE_AT") — starting it anyway, as you asked."
+      [ -z "$FREE_AT" ] || [ -n "$AT_LIMIT" ] || warn "$acct is used up until about $(fmt_time "$FREE_AT") — starting it anyway, as you asked."
       claim_account "$acct"
     else
       with_pick_lock pick_and_claim "$exclude"
@@ -481,13 +551,18 @@ cmd_run() {               # claude-args...
       acct=$PICK
     fi
     exclude=""
+    account_free_at "$acct"
+    if [ -n "$AT_LIMIT" ]; then             # only after "switch": it must not move away again at once
+      info "$acct is at the limit you set ($(limit_reached)). You asked for it, so now it is used until its quota is finished."
+      CLAUDEFULLPOOL_NO_LIMIT=$acct
+    fi
 
     # 2) build the claude command line
     if [ -z "$resume_sid" ]; then
       args=("${user_args[@]}")
     else
       filter_args "${user_args[@]}"
-      as_it_was "$resume_sid"
+      as_it_was "$resume_sid" "$mode"
       args=("${KEEP[@]}" --resume "$resume_sid")
       [ -z "$message" ] || args+=(-- "$message")
     fi
@@ -509,9 +584,13 @@ cmd_run() {               # claude-args...
       fi
       return "$rc"
     fi
-    IFS='|' read -r resume_sid reason from to status < <(jq -r '[.session_id, .reason, .from, .to, .status] | map(. // "") | join("|")' "$hf")
+    IFS='|' read -r resume_sid reason from to status mode < <(jq -r '[.session_id, .reason, .from, .to, .status, .mode] | map(. // "") | join("|")' "$hf")
     message=$(jq -r '.message // empty' "$hf")
     rm -f "$hf"
+    if [ "$mode" = "?" ]; then               # see stop_claude: never go on in yolo mode, if the user may have left it
+      mode=plan
+      info "You may have changed the mode (shift+tab) after your last message. It can't be read while a command runs, so Claude starts in plan mode. Change it with shift+tab."
+    fi
     if [ -z "$resume_sid" ]; then warn "A switch was requested, but no conversation id was recorded."; return "$rc"; fi
     case "$reason" in
       limit|login)
@@ -526,16 +605,21 @@ cmd_run() {               # claude-args...
           continue
         fi ;;
       *) exclude=$from
-         [ -n "$message" ] || ! cut_off "$resume_sid" "$status" || message=$CONTINUE_PROMPT ;;
+         if [ -n "$message" ]; then :
+         elif [ "$reason" = mylimit ] || cut_off "$resume_sid" "$status"; then message=$CONTINUE_PROMPT
+         elif [ -n "$(kept_commands "$CLAUDEFULLPOOL_RUN_ID")" ]; then message=$WATCH_PROMPT; fi ;;
     esac
     if announce_switch "$from" "$reason" "$exclude" "$to" >&2; then
-      [ "$reason" = early ] || countdown "$SWITCH_COUNTDOWN" "$resume_sid" >&2 || return 130
+      case "$reason" in
+        early|mylimit) ;;
+        *) countdown "$SWITCH_COUNTDOWN" "$resume_sid" >&2 || return 130 ;;
+      esac
     fi
   done
 }
 
 cmd_switch() {            # [account] [session] — move a running conversation to another account now
-  local to="" run="" x f lp sid acct cwd only waiting cpid r
+  local to="" run="" x f lp sid acct cwd only waiting mode cpid r
   for x in "$@"; do
     if [[ "$x" =~ ^[0-9]{8}-[0-9]+-[0-9]+$ ]]; then run=$x; else to=$(acct_name "$x"); fi
   done
@@ -567,12 +651,14 @@ cmd_switch() {            # [account] [session] — move a running conversation 
   fi
   f="$STATE_DIR/runs/$run.json"
   [ -f "$f" ] || die "No running claudefullpool session '$run'."
-  IFS='|' read -r sid acct lp waiting only cwd < <(jq -r '[.session_id, .account, (.launcher_pid | tostring), (.waiting // false | tostring), .only, .cwd] | map(. // "") | join("|")' "$f")
+  IFS='|' read -r sid acct lp waiting only mode cwd < <(jq -r '[.session_id, .account, (.launcher_pid | tostring), (.waiting // false | tostring), .only, .mode, .cwd] | map(. // "") | join("|")' "$f")
   if [ "$run" = "${CLAUDEFULLPOOL_RUN_ID:-}" ] && [ -n "${CLAUDE_CODE_SESSION_ID:-}" ]; then sid=$CLAUDE_CODE_SESSION_ID; fi
   if [ -z "$to" ]; then
-    CLAUDEFULLPOOL_ONLY=$only
+    CLAUDEFULLPOOL_ONLY=$only CLAUDEFULLPOOL_NO_LIMIT=""
+    case "$mode" in auto*) CLAUDEFULLPOOL_LIMITS=1 ;; *) CLAUDEFULLPOOL_LIMITS="" ;; esac
     pick_account "$acct"
     to=$PICK
+    [ -n "$to" ] || [ -z "$PICK_AT_LIMIT" ] || die "The other accounts are used up or at the limit you set. Nothing changed. You can still choose one, e.g. claudefullpool switch 2"
     [ -n "$to" ] || die "No other account has quota left right now. Nothing changed."
   elif [ "$to" = "$acct" ] && [ "$waiting" != true ]; then
     info "This session already uses $to."; return 0
@@ -593,6 +679,7 @@ cmd_switch() {            # [account] [session] — move a running conversation 
 
 cmd_status() {
   local i a dir prob lu left week run status r5txt upd f lp sid acct cwd mode waiting shown=0 next
+  CLAUDEFULLPOOL_LIMITS=1 CLAUDEFULLPOOL_NO_LIMIT=""
   scan_running
   pick_account
   next=$PICK
@@ -617,9 +704,11 @@ cmd_status() {
       "not logged in"|"folder missing") left="-" week="-" status="${RED}not logged in${N} — claudefullpool login $(short "$a")" ;;
       ?*) status="${RED}$prob${N}" ;;
       *)  if [ -n "$lu" ] && [ "$(limited_reason "$a")" = login ]; then status="${RED}logged out${N} — claudefullpool login $(short "$a")"
+          elif [ -n "$AT_LIMIT" ]; then status="${YEL}at your limit until $(fmt_time "$lu")${N}"
           elif [ -n "$lu" ]; then status="${RED}used up until $(fmt_time "$lu")${N}"
           elif [ "$a" = "$next" ]; then status="${GRN}ready  ← next${N}"
-          else status="ready"; fi ;;
+          else status="ready"; fi
+          ! has_limit || status+="  ${D}swap at $(limit_text) left${N}" ;;
     esac
     printf "  %-9s %-8s %-10s %-10s %-8s %-10s %s\n" "$a" "$left" "$r5txt" "$week" "$run" "$upd" "$status"
   done
@@ -765,7 +854,7 @@ backup_file() {           # file label
 
 other_copies() {          # settings.json -> the hook folders of other copies of this tool on this PC, as JSON
   jq -r '[.statusLine.command, (.hooks // {} | .[][]? | .hooks[]?.command)] | .[] | strings' "$1" 2>/dev/null \
-    | grep -oE '[^" ][^"]*/hooks/(statusline|stop-failure|stop|session-start|prompt)\.sh' | sed 's|[^/]*$||' | sort -u | while read -r d; do
+    | grep -oE '[^" ][^"]*/hooks/(statusline|stop-failure|stop|session-start|prompt|tool-batch)\.sh' | sed 's|[^/]*$||' | sort -u | while read -r d; do
         [ "$d" != "$POOL_HOME/hooks/" ] || continue
         if [ -f "${d%hooks/}accounts.conf" ] || [ ! -d "$d" ]; then printf '%s\n' "$d"; fi      # no folder: a copy that was moved or removed
       done | jq -R . | jq -s -c .
@@ -785,13 +874,16 @@ install_hooks() {         # config folder
       def cmd($n): "\"" + $home + $n + "\"";
       def ours: (.command // "") as $c | any(($copies + [$home])[]; . as $d | $c | contains($d));
       def strip: map(.hooks = ((.hooks // []) | map(select(ours | not)))) | map(select((.hooks | length) > 0));
-      def put($ev; $n): .hooks[$ev] = (((.hooks[$ev] // []) | strip) + [{hooks: [{type: "command", command: cmd($n), timeout: 10}]}]);
+      def put($ev; $n): .hooks[$ev] = (((.hooks[$ev] // []) | strip) + [{hooks: [{type: "command", command: $n, timeout: 10}]}]);
+      def newer($n): "test ! -e " + cmd($n) + " || " + cmd($n);      # silent if the user goes back to a version without it
       .statusLine = {type: "command", command: cmd("statusline.sh"), padding: 0}
       | .hooks = (.hooks // {})
-      | put("StopFailure"; "stop-failure.sh")
-      | put("Stop"; "stop.sh")
-      | put("UserPromptSubmit"; "prompt.sh")
-      | put("SessionStart"; "session-start.sh")
+      | put("StopFailure"; cmd("stop-failure.sh"))
+      | put("Stop"; cmd("stop.sh"))
+      | put("UserPromptSubmit"; cmd("prompt.sh"))
+      | put("SessionStart"; cmd("session-start.sh"))
+      | put("PostToolBatch"; newer("tool-batch.sh"))
+      | put("SubagentStop"; newer("tool-batch.sh"))
       | if $yolo then .skipDangerousModePermissionPrompt = true else . end
     ' "$s" > "$tmp"; then
     mv -f "$tmp" "$s"
@@ -1099,6 +1191,7 @@ main() {
     help|-h|--help) cmd_help; return ;;
     status|s|--status|switch|add|login|logout|accounts|move|reset|log|logs|setup|doctor|uninstall) ;;
     update) cmd_update; return ;;
+    setlimitquota) direct_limits "${@:2}" || self_update "$@" ;;
     *) self_update "$@" ;;
   esac
   load_accounts
@@ -1107,13 +1200,21 @@ main() {
       if [[ "${2:-}" == *,* ]] && [ -z "$GROUP_ARG" ] && is_group "$2"; then
         set_group "$2"; set -- resume "${@:3}"
       fi
-      [ "${2:-}" = startwith ] || break
       # Parse "resume startwith N" like "startwith N resume", keeping the ID and flags in place.
-      set -- startwith "${3:-}" resume "${@:4}"
+      case "${2:-}" in
+        startwith)     set -- startwith "${3:-}" resume "${@:4}" ;;
+        setlimitquota) set -- setlimitquota resume "${@:3}" ;;
+        *) break ;;
+      esac
+    elif [ "$1 ${2:-}" = "continue setlimitquota" ]; then
+      set -- setlimitquota continue "${@:3}"
     fi
     case "$1" in
       manual|switchoff|switch-off|ask) MANUAL=1 ;;
       auto|switchon|switch-on) ;;
+      setlimitquota)
+         if direct_limits "${@:2}"; then limits_menu 0 "${@:2}"; return; fi
+         LIMITS_MENU=1 ;;
       startwith|fix|use)
          [ -z "$START_ACCT" ] || die "Choose a starting account only once."
          if [ "$1" = startwith ] && ! [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] && ! account_dir "${2:-}" >/dev/null; then
@@ -1131,6 +1232,9 @@ main() {
     shift
   done
   [ -z "$START_ACCT" ] || in_group "$START_ACCT" || die "$START_ACCT is not one of the accounts $GROUP_ARG."
+  if [ "$LIMITS_MENU" = 1 ] && { [ "$MANUAL" = 1 ] || [ "$START_OPTION" = fix ]; }; then
+    die "\"setlimitquota\" swaps the accounts by itself, so it does not go with \"manual\" or \"fix\". Use for example:  claudefullpool 1,2 startwith 1 setlimitquota"
+  fi
   case "${1:-}" in
     status|s|--status) cmd_status ;;
     switch)         shift; cmd_switch "$@" ;;

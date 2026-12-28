@@ -81,6 +81,9 @@ class Terminal(bench.Terminal):
     def send(self, data):
         kernel32.WriteFile(self.keyboard, data, len(data), ctypes.byref(wintypes.DWORD()), None)
 
+    def hang_up(self):
+        self.close()
+
     def close(self):
         """As the X of the window does it: everything in it gets the message to end."""
         if self.console:

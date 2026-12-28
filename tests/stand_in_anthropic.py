@@ -1,7 +1,8 @@
 """A stand-in for Anthropic's server (see stand_in.py), for the real Claude Code.
 
 It answers every question with "ANSWER-FROM-acct-1". "RUNSHELL: command" makes Claude run that command,
-"RUNBACKGROUND: command" runs it in the background.
+"RUNBACKGROUND: command" runs it in the background. "RUNSTEPS 5: command" runs it five times in one turn, one after
+the other, and "RUNTOOL Name {…}" uses any other tool.
 More in state.json: refused (the login no longer works), delay (seconds before an answer).
 """
 import json
@@ -9,6 +10,11 @@ import re
 import time
 
 from stand_in import FOLDER, StandIn, events, note, serve, state
+
+
+def parts(message):
+    content = message.get("content")
+    return content if isinstance(content, list) else [{"type": "text", "text": str(content)}]
 
 
 class Anthropic(StandIn):
@@ -49,20 +55,30 @@ class Anthropic(StandIn):
             note(account, "limit" if chat else "side")
             return self.error(429, "rate_limit_error", "This request would exceed your account's rate limit.", headers)
 
+        messages = question.get("messages") or []
         new = []                                            # what came since the last answer
-        for message in reversed(question.get("messages") or []):
+        for message in reversed(messages):
             if message.get("role") == "assistant":
                 break
-            content = message.get("content")
-            new = (content if isinstance(content, list) else [{"type": "text", "text": str(content)}]) + new
+            new = parts(message) + new
         typed = re.sub(r"<system-reminder>.*?</system-reminder>", "", " ".join(p.get("text", "") for p in new), flags=re.S)
-        command = re.search(r"RUN(?:SHELL|BACKGROUND):([^\n\"<]+)", typed) if chat else None
-        if any(part.get("type") == "tool_result" for part in new):
-            command = None
+        tool = None                                         # name and arguments
+        if chat and not any(part.get("type") == "tool_result" for part in new):
+            if command := re.search(r"RUN(?:SHELL|BACKGROUND):([^\n\"<]+)", typed):
+                tool = "Bash", {"command": command[1].strip(), "run_in_background": "RUNBACKGROUND" in typed}
+            elif other := re.search(r"RUNTOOL (\w+) (\{.*\})", typed):
+                tool = other[1], json.loads(other[2])
+        steps, done = None, 0                               # they go on after a switch in the middle of them
+        for part in (part for message in messages for part in parts(message)):
+            if part.get("type") == "text" and (found := re.search(r"RUN(?:STEPS (\d+)|TOOL):?([^\n\"<]+)", part["text"])):
+                steps, done = found[1] and found, 0         # RUNTOOL can give steps to a sub-agent
+            done += part.get("type") == "tool_result"
+        if chat and steps and done < int(steps[1]):
+            tool = "Bash", {"command": steps[2].strip()}
         if chat:
             (FOLDER / "last-request.json").write_text(json.dumps(question))
             time.sleep(quota.get("delay", 0))
-        note(account, "tool" if command else "answer" if chat else "side")
+        note(account, "tool" if tool else "answer" if chat else "side")
 
         text = f"ANSWER-FROM-{account}"
         message = {"id": f"msg_{time.time_ns()}", "type": "message", "role": "assistant", "model": question.get("model"),
@@ -70,14 +86,13 @@ class Anthropic(StandIn):
         if not question.get("stream"):
             message.update(content=[{"type": "text", "text": text}], stop_reason="end_turn")
             return self.reply(200, message, headers)
-        if command:
-            block = {"type": "tool_use", "id": f"toolu_{time.time_ns()}", "name": "Bash", "input": {}}
-            arguments = {"command": command[1].strip(), "description": "Run the test command",
-                         "run_in_background": "RUNBACKGROUND" in typed}
+        if tool:
+            block = {"type": "tool_use", "id": f"toolu_{time.time_ns()}", "name": tool[0], "input": {}}
+            arguments = {"description": "Run the test command", **tool[1]} if tool[0] == "Bash" else tool[1]
             delta = {"type": "input_json_delta", "partial_json": json.dumps(arguments)}
         else:
             block, delta = {"type": "text", "text": ""}, {"type": "text_delta", "text": text}
-        stop = {"stop_reason": "tool_use" if command else "end_turn", "stop_sequence": None}
+        stop = {"stop_reason": "tool_use" if tool else "end_turn", "stop_sequence": None}
         self.reply(200, events(("message_start", {"message": message}),
                                ("content_block_start", {"index": 0, "content_block": block}),
                                ("content_block_delta", {"index": 0, "delta": delta}),

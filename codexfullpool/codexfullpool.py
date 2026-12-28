@@ -15,6 +15,7 @@ import asyncio
 import base64
 import fcntl
 import json
+import math
 import os
 import re
 import shutil
@@ -33,6 +34,7 @@ import pool_security  # noqa: E402
 if __name__ == "__main__":
     GENERATION = pool_security.guard(sys.argv[1:])
 import accounts  # noqa: E402
+import quota_limits  # noqa: E402
 sys.path.insert(0, str(HERE / "vendor" / "websockets-15.0.1-py3-none-any.whl"))
 from websockets.asyncio.client import unix_connect  # noqa: E402
 from websockets.asyncio.server import unix_serve  # noqa: E402
@@ -48,6 +50,7 @@ POOL_HOME = HOME / ".codexfullpool"      # Codex keeps the pool's conversations 
 OWN = POOL_HOME / "pool"                 # our own files: event log and running sessions
 RUNS, LOG = OWN / "runs", OWN / "pool.log"
 ORDER = accounts.Order(OWN)
+LIMITS = quota_limits.Limits(OWN)       # "codexfullpool setlimitquota"
 DEFAULT_HOME = HOME / ".codex"          # settings and terminal stay here even if its number changes
 FILE_STORE = ["-c", 'cli_auth_credentials_store="file"']
 
@@ -60,6 +63,8 @@ CONTINUE = ("The last turn was cut off, because the account reached a limit or w
             "First check where the work stands (git status, the files you were editing, anything that was running), "
             "then continue from where you stopped. If it was already finished, just say so.")
 LIMIT, LOGGED_OUT = "reached its usage limit", "is logged out"      # why another account has to go on
+OWN_LIMIT = "reached the limit you set"
+SOONER = "To go on sooner, change the limits in another terminal: codexfullpool setlimitquota"
 MOVED = "network permission was revoked"        # Codex's own words when the account changes while it waits for an answer
 
 COLOR = sys.stdout.isatty()
@@ -258,9 +263,19 @@ class Quota(NamedTuple):
     reset: Optional[int]         # when the 5-hour quota resets
     week_used: Optional[int]
     free_at: Optional[int]       # used up until then; None = can be used now
+    own_limit: str = ""          # "5h 4% left", if only the limit that the user set is in the way
 
 
-def parse_quota(usage):
+def limit_of(n):
+    """How much of the 5-hour and the weekly quota the user wants to keep, in %. (0, 0) = no limit"""
+    return LIMITS.of(ORDER.profile(acct(n)))
+
+
+def no_limit(n):
+    return 0, 0
+
+
+def parse_quota(usage, limit=(0, 0)):
     limits = usage["rateLimits"]
     now = int(time.time())
     windows = [w for w in (limits.get("primary"), limits.get("secondary")) if w]
@@ -270,23 +285,27 @@ def parse_quota(usage):
     main = short or week
     left = 100 - round(main["usedPercent"]) if main else 100
     full = [w for w in windows if w["usedPercent"] >= 100]
+    used_up = bool(full or limits.get("spendControlReached") or usage.get("ordinaryUsageAllowed") is False)
+    low = {name: w for name, w, keep in (("5h", short, limit[0]), ("week", week, limit[1]))
+           if w and keep and 100 - round(w["usedPercent"]) <= keep}
     free_at = None
-    if full or limits.get("spendControlReached") or usage.get("ordinaryUsageAllowed") is False:
-        resets = [w["resetsAt"] for w in (full or windows) if w.get("resetsAt")]
-        free_at = max(max(resets) if full and resets else min(resets, default=now + 1800), now + 1)
-        left = 0
-    return Quota(max(0, min(100, left)), main.get("resetsAt") if main else None,
-                 round(week["usedPercent"]) if week else None, free_at)
+    if used_up or low:
+        over = full + list(low.values())
+        resets = [w["resetsAt"] for w in (over or windows) if w.get("resetsAt")]
+        free_at = max(max(resets) if over and resets else min(resets, default=now + 1800), now + 1)
+    return Quota(0 if used_up else max(0, min(100, left)), main.get("resetsAt") if main else None,
+                 round(week["usedPercent"]) if week else None, free_at,
+                 "" if used_up else ", ".join(f"{name} {100 - round(w['usedPercent'])}% left" for name, w in low.items()))
 
 
-async def read_quota(n):
+async def read_quota(n, limit=(0, 0)):
     async with ask_codex(home_of(n)) as rpc:
-        return parse_quota(await rpc.call("account/rateLimits/read", {"supportsLunaReserve": False}))
+        return parse_quota(await rpc.call("account/rateLimits/read", {"supportsLunaReserve": False}), limit)
 
 
-async def read_quotas(numbers):
+async def read_quotas(numbers, limits=no_limit):
     """{account: Quota, or the error}"""
-    results = await asyncio.gather(*(asyncio.wait_for(read_quota(n), 40) for n in numbers), return_exceptions=True)
+    results = await asyncio.gather(*(asyncio.wait_for(read_quota(n, limits(n)), 40) for n in numbers), return_exceptions=True)
     for result in results:
         if isinstance(result, BaseException) and not isinstance(result, Exception):
             raise result
@@ -307,9 +326,22 @@ def best_account(quotas, not_before=None):
     return (-max(choices)[2] if choices else None), (min(waits) if waits else None)
 
 
+def own_limits(quotas):
+    """Is one of them only at the limit that the user set?"""
+    return any(isinstance(quota, Quota) and quota.own_limit for quota in quotas.values())
+
+
 def nap(until):
     """How long to sleep before looking at the quota again."""
     return min(LONGEST_NAP, max(5, until - time.time() + 3)) if until else RETRY
+
+
+async def doze(until, tell=lambda: None):
+    """Sleep that long, or until the user changes the limits."""
+    end, limits = time.time() + nap(until), LIMITS.stamp()
+    while time.time() < end and LIMITS.stamp() == limits:
+        tell()
+        await asyncio.sleep(1)
 
 
 # ============================== saved conversations ==============================
@@ -438,19 +470,23 @@ class Stopped(NamedTuple):
     """A turn that another account has to continue."""
     link: Link
     turn: str
-    problem: str                                # LIMIT, LOGGED_OUT or MOVED
+    problem: str                                # LIMIT, OWN_LIMIT, LOGGED_OUT or MOVED
 
 
 class Session:
-    def __init__(self, allowed, manual, start, early, words):
-        self.allowed, self.manual, self.active, self.early, self.words = allowed, manual, start, early, words
+    def __init__(self, allowed, manual, start, auto, words):
+        self.allowed, self.manual, self.active, self.auto, self.words = allowed, manual, start, auto, words
+        self.early = auto and len(allowed) > 1
         self.run = f"{datetime.now():%Y%m%d-%H%M%S}-{os.getpid()}"
         self.used = None            # % of the 5-hour quota used, as last reported by the running session
+        self.week_used = None       # the same for the weekly quota
         self.not_before = {}        # account -> it hit its limit; do not use it before this time
         self.changing = asyncio.Lock()
         self.target = start         # the account in use, or the one it is changing to
         self.turn_on = {}           # conversation -> the account its current turn started on
-        self.working = set()        # conversations with a turn that has not ended
+        self.working = {}           # conversation -> (Link, turn) that has not ended; None: only asked for
+        self.tool_since = {}        # conversation -> since when it waits for a command
+        self.step_done = 0          # when a turn last had its result and was about to ask the AI again
         self.children = set()       # conversations of sub-agents: the main conversation takes care of them
         self.typed_in = set()       # conversations the user wrote in, so never a sub-agent
         self.cut_off = {}           # conversation -> Stopped: to be continued as soon as an account can be used
@@ -459,6 +495,9 @@ class Session:
         self.opened = None          # the conversation to name when the session ends
         self.tasks, self.links = set(), []
         self.moving = False         # an early move to another account is being prepared
+        self.beyond = None          # the account that the user asked for although it was at its limit
+        self.look_again = 0         # do not check before this time whether the account is at its limit
+        self.pausing = set()        # conversations that are stopped here, because no account is left
         self.token = None           # the login the app server uses now
         self.dead = {}              # account -> its login that OpenAI refused; skipped until it is logged in again
         self.renewed = 0            # when the login was last renewed
@@ -481,8 +520,12 @@ class Session:
             await self.rpc.call("account/login/start", {
                 "type": "chatgptAuthTokens", "accessToken": login.token, "chatgptAccountId": login.account_id})
             if n != self.active:
-                self.used = None
+                self.used = self.week_used = None
+            if n != self.beyond:
+                self.beyond = None
             self.active, self.token = n, login.token
+            for thread in self.tool_since:      # when its command has ended, it goes on with the new login
+                self.turn_on[thread] = n
         self.save()
 
     def accounts(self):
@@ -546,12 +589,17 @@ class Session:
 
     async def switch_now(self, wanted):
         if wanted is None:
-            others = [n for n in self.accounts() if n != self.active]
-            wanted, _ = best_account(await read_quotas(others), self.not_before)
+            quotas = await read_quotas([n for n in self.accounts() if n != self.active], self.limit_of)
+            wanted, _ = best_account(quotas, self.not_before)
+            if wanted is None and own_limits(quotas):
+                return ("The other accounts are used up or at the limit you set. Nothing changed. "
+                        "You can still choose one, e.g. codexfullpool switch 2")
             if wanted is None:
                 return "No other account has quota left right now. Nothing changed."
         elif wanted == self.active:
             return f"This session already uses {acct(wanted)}."
+        elif own_limits(await read_quotas([wanted], self.limit_of)):
+            self.beyond = wanted                # it must not move away again at once
         leaving = self.active
         await self.use(wanted)
         self.not_before.pop(wanted, None)
@@ -561,16 +609,82 @@ class Session:
             await link.tell(thread, f"now using {acct(wanted)}, as you asked.")
         if not self.only_moved():
             self.start_recovery(using=wanted)
-        return f"Moved from {acct(leaving)} to {acct(wanted)}. The conversation stays open."
+        return f"Moved from {acct(leaving)} to {acct(wanted)}. The conversation stays open." + (
+            " It is at the limit you set. You asked for it, so now it is used until its quota is finished." if self.beyond else "")
 
     def open_links(self):
         return [(link, link.current) for link in self.links if link.current]
 
+    # ---- the limits that the user set: "codexfullpool setlimitquota" ----
+
+    def limit_of(self, n):
+        """They count only in automatic mode, and not for an account that the user asked for beyond its limit."""
+        return limit_of(n) if self.auto and n != self.beyond else (0, 0)
+
+    async def watch_own_limit(self):
+        """Also while a turn is at work, and at once when the user changes a limit."""
+        while True:
+            await asyncio.sleep(0.5)
+            five, week = self.limit_of(self.active)
+            if (five and 100 - (self.used or 0) <= five or week and 100 - (self.week_used or 0) <= week) \
+                    and time.time() >= self.look_again and not self.moving and not self.cut_off:
+                self.moving, self.look_again = True, time.time() + 30
+                try:
+                    await self.leave_at_own_limit()
+                except (RuntimeError, OSError, asyncio.TimeoutError) as error:
+                    log(f"ERROR  could not leave {acct(self.active)} at its limit: {error}")
+                finally:
+                    self.moving = False
+
+    async def leave_at_own_limit(self):
+        """Go on with another account, without a break in the work if that is possible."""
+        leaving, quotas = self.active, await read_quotas(self.accounts(), self.limit_of)
+        here = quotas.pop(leaving, None)
+        if not isinstance(here, Quota) or not here.free_at:
+            return                              # the last numbers were still those of the account before
+        best, _ = best_account(quotas, self.not_before)
+        if best is None and not self.working:
+            return                              # it stands by with the next message
+        started = time.time()
+        while self.working:
+            waited, between_two_steps = time.time() - started, time.time() - self.step_done < 0.1
+            if any(thread in self.children for thread in self.working):
+                if waited > 60:                 # the work of a sub-agent would be lost: wait on, with new numbers
+                    self.look_again = 0
+                    return
+            elif best is not None and self.nothing_asked():
+                break                           # the turn does not even notice it
+            elif between_two_steps and (best is None or waited > 60) or waited > 120:
+                break                           # the turn is cut off here, and goes on by itself
+            await asyncio.sleep(0.05)
+        if self.active != leaving or self.cut_off:
+            return
+        why = f"{acct(leaving)} {OWN_LIMIT} ({here.own_limit})" if here.own_limit else f"{acct(leaving)} is used up"
+        if best is None:                        # stop here; recover() stands by, and then continues
+            for thread, turn in self.working.items():
+                if turn:
+                    self.pausing.add(thread)
+                    await turn[0].server.send(json.dumps({"id": f"codexfullpool-pause-{thread}", "method": "turn/interrupt",
+                                                          "params": {"threadId": thread, "turnId": turn[1]}}))
+            return
+        await self.use(best)
+        self.look_again = 0
+        log(f"SWITCH {why} → {acct(best)} ({quotas[best].left}% left)")
+        for link, thread in self.open_links():
+            await link.tell(thread, f"{why}. Now using {acct(best)} ({quotas[best].left}% left).")
+
+    def nothing_asked(self):
+        """Does every turn wait for a command? Then no question to the AI is open, which a change of the login would cut off.
+        Of the commands that still run after 0.3 s, hardly any ends within the next moment."""
+        return all(time.time() - self.tool_since.get(thread, math.inf) >= 0.3 for thread in self.working)
+
     # ---- when an account can not go on ----
 
     def account_problem(self, thread, error):
-        """LIMIT, LOGGED_OUT or MOVED if the turn failed because of the account, else None."""
+        """LIMIT, OWN_LIMIT, LOGGED_OUT or MOVED if the turn failed because of the account, else None."""
         kind, n = error.get("codexErrorInfo"), self.turn_on.get(thread, self.active)
+        if error.get("message") == OWN_LIMIT:
+            return OWN_LIMIT
         if MOVED in str(error.get("message")):
             return MOVED
         if kind == "usageLimitExceeded":
@@ -649,8 +763,7 @@ class Session:
     async def find_quota(self):
         """The account to continue on. Returns None if the user chose to stop."""
         leaving, only_this = self.active, False
-        numbers = self.accounts()
-        quotas = await read_quotas(numbers)
+        quotas = await read_quotas(self.accounts(), self.limit_of)
         here = quotas.get(leaving)
         problem = next((stopped.problem for thread, stopped in self.cut_off.items()
                         if stopped.problem != MOVED and self.turn_on.get(thread, leaving) == leaving), None)
@@ -662,6 +775,8 @@ class Session:
             log(f"LIMIT  {acct(leaving)} hit its usage limit — free again about {clock(self.not_before[leaving])}")
         elif problem == LOGGED_OUT:
             log(f"LOGIN  {acct(leaving)} is logged out — log it in again: codexfullpool login {leaving}")
+        elif problem == OWN_LIMIT:
+            log(f"LIMIT  {acct(leaving)} {OWN_LIMIT}")
         best, soonest = best_account(quotas, self.not_before)
 
         if self.manual and problem:
@@ -684,8 +799,8 @@ class Session:
             if told is None or abs((soonest or 0) - told) > 90:
                 told = soonest or 0
                 await self.tell_standby(leaving, only_this, soonest, quotas)
-            await asyncio.sleep(nap(soonest))
-            quotas = await read_quotas([n for n in self.accounts() if n == leaving or not only_this])
+            await doze(soonest)
+            quotas = await read_quotas([n for n in self.accounts() if n == leaving or not only_this], self.limit_of)
             best, soonest = best_account(quotas, self.not_before)
             if best is not None:
                 log(f"RESET  {acct(best)} can be used again ({quotas[best].left}% left)")
@@ -700,8 +815,10 @@ class Session:
             who = ", ".join(acct(n) for n in quotas if n in allowed and self.free_time(n, quotas) == soonest)
             what = f"{acct(allowed[0])} is" if len(allowed) == 1 else "All accounts are"
             log(f"WAIT   until about {clock(soonest)} ({who})")
-            await self.show_all(f"{what} used up. Standing by until {clock(soonest)}{f' ({who})' if who and len(allowed) > 1 else ''}, "
-                                f"then this continues by itself. Keep this window open.{renew}")
+            own = own_limits(quotas)
+            await self.show_all(f"{what} used up{' or at the limit you set' if own else ''}. "
+                                f"Standing by until {clock(soonest)}{f' ({who})' if who and len(allowed) > 1 else ''}, "
+                                f"then this continues by itself. Keep this window open.{f' {SOONER}.' if own else ''}{renew}")
         else:
             log("WAIT   no account can be used right now")
             await self.show_all(f"No account can be used right now.{renew} Checking again every minute; "
@@ -718,7 +835,7 @@ class Session:
         """
         try:
             leaving, used = self.active, self.used or 0
-            quotas = await read_quotas(self.accounts())
+            quotas = await read_quotas(self.accounts(), self.limit_of)
             here = quotas.pop(leaving, None)
             if used_up:
                 self.not_before[leaving] = (here.free_at or here.reset if isinstance(here, Quota) else None) or int(time.time()) + 1800
@@ -814,7 +931,7 @@ class Session:
             elif method == "turn/start":
                 link.current = params.get("threadId")
                 self.typed_in.add(link.current)
-                self.working.add(link.current)
+                self.working.setdefault(link.current)
                 self.children.discard(link.current)
                 if params.get("model"):
                     link.models[params["threadId"]] = params["model"]
@@ -838,10 +955,15 @@ class Session:
                 continue
             if str(msg.get("id", "")).startswith("codexfullpool-") and "method" not in msg:
                 if "error" in msg:
-                    log(f"ERROR  could not continue: {msg['error']}")
-                    await link.tell(link.current, 'could not continue by itself. Type "continue".')
+                    log(f"ERROR  {msg['id']}: {msg['error']}")
+                    if "-pause-" not in msg["id"]:
+                        await link.tell(link.current, 'could not continue by itself. Type "continue".')
                 continue
             self.keep_track(link, msg)
+            if method == "turn/completed" and params.get("threadId") in self.pausing:       # see leave_at_own_limit()
+                self.pausing.discard(params["threadId"])
+                if params["turn"]["status"] == "interrupted":
+                    params["turn"].update(status="failed", error={"message": OWN_LIMIT, "misalignment": None})
             thread, error = params.get("threadId"), turn_error(msg)
             problem = self.account_problem(thread, error) if error else None
             if problem:                         # Codex would offer to buy more usage; say it in our words instead
@@ -856,7 +978,7 @@ class Session:
                 if problem:
                     self.account_failed(link, thread, turn["id"], problem)
                 elif self.early and turn["status"] == "completed" and thread not in self.children \
-                        and (self.used or 0) >= SWITCH_AT and not self.moving:
+                        and (self.used or 0) >= SWITCH_AT and not self.limit_of(self.active)[0] and not self.moving:
                     self.moving = True
                     self.background(self.move_early(link, thread, used_up=False))
 
@@ -877,13 +999,26 @@ class Session:
             self.children.add(params["threadId"])               # started by another turn: a sub-agent
         if method == "turn/started":
             self.turn_on[params["threadId"]] = self.active
-            self.working.add(params["threadId"])
+            self.working[params["threadId"]] = link, params["turn"]["id"]
+            self.look_again = 0
         elif method == "turn/completed":
-            self.working.discard(params["threadId"])
+            self.working.pop(params["threadId"], None)
         elif method == "account/rateLimits/updated":
-            window = (params.get("rateLimits") or {}).get("primary") or {}
-            if window.get("usedPercent") is not None and (window.get("windowDurationMins") or 0) <= 1440:
-                self.used = round(window["usedPercent"])
+            for name in ("primary", "secondary"):
+                window = (params.get("rateLimits") or {}).get(name) or {}
+                if window.get("usedPercent") is None:
+                    continue
+                if (window.get("windowDurationMins") or 0) <= 1440:
+                    self.used = round(window["usedPercent"])
+                else:
+                    self.week_used = round(window["usedPercent"])
+        # A turn waits for a command from its start until the numbers of the last answer come. Then it asks the AI again.
+        if method == "item/started" and params["item"].get("type") in ("commandExecution", "mcpToolCall"):
+            self.tool_since[params["threadId"]] = time.time()
+        elif method in ("item/completed", "thread/tokenUsage/updated", "turn/started", "turn/completed"):
+            self.tool_since.pop(params.get("threadId"), None)
+            if method == "thread/tokenUsage/updated":
+                self.step_done = time.time()
 
     # ---- start and stop ----
 
@@ -926,7 +1061,7 @@ class Session:
                     try:
                         await self.rpc.call("initialize", INIT)
                         await self.use(self.active)
-                        helpers.append(asyncio.create_task(self.watch_for_switch()))
+                        helpers += [asyncio.create_task(self.watch_for_switch()), asyncio.create_task(self.watch_own_limit())]
                         async with unix_serve(self.bridge, frontend, max_size=None):
                             screen = await asyncio.create_subprocess_exec(
                                 "codex", "--remote", "unix://" + frontend, *QUIET, *command, cwd=cwd, env=clean_env(DEFAULT_HOME))
@@ -956,13 +1091,14 @@ async def account_to_start(allowed, options):
     """Pick the account. When all of them are used up, stand by until one resets."""
     first = True
     while True:
-        quotas = await read_quotas(allowed)
+        quotas = await read_quotas(allowed, no_limit if options.manual or options.fixed else limit_of)
         if first and options.start_account:
             n = options.start_account
             quota = quotas[n]
             if not isinstance(quota, Quota) or not quota.free_at:
                 return n, quota
-            message = f"{acct(n)} is used up until about {clock(quota.free_at)}"
+            problem = f"at the limit you set ({quota.own_limit})," if quota.own_limit else "used up"
+            message = f"{acct(n)} is {problem} until about {clock(quota.free_at)}"
             if options.fixed:
                 info(f"{YEL}{message} — starting it anyway, as you asked.{N}")
                 return n, quota
@@ -981,14 +1117,13 @@ async def account_to_start(allowed, options):
             continue
         if first:
             what = f"{acct(allowed[0])} is" if len(allowed) == 1 else "All accounts are"
-            info(f"{what} used up. Standing by until about {B}{clock(soonest)}{N}, then this starts by itself — Ctrl+C to quit.")
+            info(f"{what} used up{' or at the limit you set' if own_limits(quotas) else ''}. "
+                 f"Standing by until about {B}{clock(soonest)}{N}, then this starts by itself — Ctrl+C to quit.")
+            if own_limits(quotas):
+                info(SOONER)
             log(f"WAIT   until about {clock(soonest)} before starting")
             first = False
-        end = time.time() + nap(soonest)
-        while time.time() < end:
-            if COLOR:
-                print(f"\r  standing by… {span(soonest - time.time())} to go   ", end="", flush=True)
-            await asyncio.sleep(1)
+        await doze(soonest, lambda: COLOR and print(f"\r  standing by… {span(soonest - time.time())} to go   ", end="", flush=True))
         if COLOR:
             print("\r" + " " * 50 + "\r", end="", flush=True)
 
@@ -1035,12 +1170,17 @@ async def start(options, action, args):
     if older(version, TESTED_CODEX[0]):
         info(f"{YEL}Codex {version} is older than codexfullpool was tested with. If something fails, run: codex update{N}")
     pool_security.check(GENERATION)
-    n, quota = await account_to_start(allowed, options)
     mode = "manual" if options.manual else "fixed" if options.fixed else "auto"
+    limits = " · ".join(f"{acct(n)} {quota_limits.words(limit_of(n))}" for n in allowed if any(limit_of(n)))
+    if limits and mode == "auto":
+        info(f"Swaps when this much is left:  {limits}   {D}(change it: codexfullpool setlimitquota){N}")
+    elif limits:
+        info(f'Your quota limits ({limits}) do not count here: "{"manual" if options.manual else "fix"}" goes on until the quota is finished.')
+    n, quota = await account_to_start(allowed, options)
     words = mode + (" · " + "+".join(map(acct, options.only)) if options.only else "")
     left = f" — 5h left {quota.left}%" if isinstance(quota, Quota) else ""
     info(f"Starting Codex on {B}{acct(n)}{N}{left}  {D}[{words}]{N}")
-    session = Session(allowed, options.manual, n, mode == "auto" and len(allowed) > 1, words)
+    session = Session(allowed, options.manual, n, mode == "auto", words)
     log(f"START  {acct(n)}  ({words})  run={session.run}  folder={pretty(cwd or os.getcwd())}")
 
     me, loop = asyncio.current_task(), asyncio.get_running_loop()
@@ -1077,7 +1217,7 @@ async def cmd_status():
     numbers = listed_accounts()
     logins = {n: read_login(n) for n in numbers}
     usable = usable_logins(numbers, tell=False)
-    quotas = await read_quotas([n for n in numbers if logins[n]])
+    quotas = await read_quotas([n for n in numbers if logins[n]], limit_of)
     best, _ = best_account({n: q for n, q in quotas.items() if n in usable})
     say(f"{B}Codex account pool{N}  {D}{datetime.now():%a %H:%M}{N}\n")
     say(f"  {D}{'ACCOUNT':<9} {'5H LEFT':<8} {'5H RESETS':<10} {'WEEK USED':<10} STATUS{N}")
@@ -1094,9 +1234,12 @@ async def cmd_status():
             if n not in usable:
                 status = f"{RED}same login as another account{N} — codexfullpool login {n}"
             elif quota.free_at:
-                status = f"{RED}used up until {clock(quota.free_at)}{N}"
+                status = f"{YEL}at your limit until {clock(quota.free_at)}{N}" if quota.own_limit else \
+                    f"{RED}used up until {clock(quota.free_at)}{N}"
             else:
                 status = f"{GRN}ready  ← next{N}" if n == best else "ready"
+            if any(limit_of(n)):
+                status += f"  {D}swap at {quota_limits.words(limit_of(n))} left{N}"
         say(f"  {acct(n):<9} {cells[0]:<8} {cells[1]:<10} {cells[2]:<10} {status}")
     runs = live_runs()
     if runs:
@@ -1140,6 +1283,12 @@ async def cmd_switch(args):
     die("The session did not answer. Try again.")
 
 
+def account_rows():
+    """The logged-in accounts, for the menus"""
+    return [accounts.Account(acct(n), login.email, home_of(n) == DEFAULT_HOME)
+            for n in known_accounts() if (login := read_login(n))]
+
+
 def cmd_accounts(args):
     def logout(name):
         n = accounts.number(name)
@@ -1152,9 +1301,7 @@ def cmd_accounts(args):
         return True
 
     with ORDER.editing():
-        rows = [accounts.Account(acct(n), login.email, home_of(n) == DEFAULT_HOME)
-                for n in known_accounts() if (login := read_login(n))]
-        return accounts.manage("codexfullpool", args, ORDER, rows, live_runs, logout)
+        return accounts.manage("codexfullpool", args, ORDER, account_rows(), live_runs, logout)
 
 
 def cmd_login(n, args):
@@ -1288,21 +1435,31 @@ def numbers_in(word):
 
 def main(args):
     only = start_account = None
-    manual = fixed = False
+    manual = fixed = limits_menu = False
     while args:
         if args[0] == "resume":
             if not only and len(args) > 1 and "," in args[1] and numbers_in(args[1]):
                 only = numbers_in(args.pop(1))          # "resume 1,2"
-            if args[1:2] != ["startwith"]:
-                break
             # Parse "resume startwith N" like "startwith N resume", keeping the ID and flags in place.
-            args = [*args[1:3], "resume", *args[3:]]
+            if args[1:2] == ["startwith"]:
+                args = [*args[1:3], "resume", *args[3:]]
+            elif args[1:2] == ["setlimitquota"]:
+                args = ["setlimitquota", "resume", *args[2:]]
+            else:
+                break
+        elif args[:2] == ["continue", "setlimitquota"]:
+            args = ["setlimitquota", "continue", *args[2:]]
         if numbers_in(args[0]) and only is None:
             only = numbers_in(args.pop(0))
         elif args[0] in ("manual", "switchoff"):
             manual = bool(args.pop(0))
         elif args[0] == "auto":
             args.pop(0)
+        elif args[0] == "setlimitquota":
+            if quota_limits.direct(args[1:]):
+                quota_limits.command("codexfullpool", args[1:], ORDER, account_rows())
+                return 0
+            limits_menu = bool(args.pop(0))
         elif args[0] == "startwith" or (args[0] == "fix" and len(args) > 1 and args[1].isdecimal()):
             if start_account:
                 die("Choose a starting account only once.")
@@ -1315,6 +1472,9 @@ def main(args):
     word = args[0] if args else ""
     if start_account and only and start_account not in only:
         die(f"{acct(start_account)} is not one of the accounts {','.join(map(str, only))}.")
+    if limits_menu and (manual or fixed):
+        die('"setlimitquota" swaps the accounts by itself, so it does not go with "manual" or "fix". '
+            "Use for example: codexfullpool 1,2 startwith 1 setlimitquota")
     options = Options(only, manual, start_account, fixed)
 
     if word in ("help", "-h", "--help"):
@@ -1367,6 +1527,8 @@ def main(args):
         else:
             action = "id"
     with ORDER.in_use("codexfullpool"):
+        if limits_menu and not quota_limits.command("codexfullpool", [], ORDER, account_rows(), list(map(acct, only or [])), starts=True):
+            return 0
         return asyncio.run(pool_security.supervised(GENERATION, start(options, action, rest)))
 
 

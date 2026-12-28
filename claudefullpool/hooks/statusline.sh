@@ -21,8 +21,9 @@ if [ -n "$acct" ]; then
   printf '%s\n' "$input" > "$STATE_DIR/debug/statusline-$acct.json" 2>/dev/null
   if [ -n "$u5" ] || [ -n "$u7" ]; then save_usage "$acct" "$u5" "$r5" "$u7" "$r7"; fi
 fi
-if [ -n "$CLAUDEFULLPOOL_RUN_ID" ] && [ -n "$effort" ]; then      # the next account goes on with the same effort
-  printf '%s\n' "$effort" > "$STATE_DIR/runs/$CLAUDEFULLPOOL_RUN_ID.effort" 2>/dev/null
+if [ -n "$CLAUDEFULLPOOL_RUN_ID" ]; then
+  [ -z "$effort" ] || printf '%s\n' "$effort" > "$STATE_DIR/runs/$CLAUDEFULLPOOL_RUN_ID.effort" 2>/dev/null     # the next account goes on with it
+  watch_mode "$input" "$acct"
 fi
 
 e=$'\e'; RST="$e[0m"; DIM="$e[2m"; BLD="$e[1m"; CY="$e[36m"; GR="$e[32m"; YL="$e[33m"; RD="$e[31m"
@@ -42,6 +43,9 @@ fi
 [ -n "$u7" ] && line+=" │ week ${u7}% used"
 
 if [ -n "$acct" ]; then
+  read_limits "$acct"                           # set with "claudefullpool setlimitquota"
+  limit=$(limit_text)
+  [ -z "$limit" ] || line+=" │ ${DIM}swap at $limit left${RST}"
   pick_account "$acct" fast
   if [ -n "$PICK" ]; then
     read_usage "$PICK"

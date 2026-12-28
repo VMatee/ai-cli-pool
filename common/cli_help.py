@@ -38,6 +38,20 @@ def help_text(tool, *, color=False, windows=False, settings=None):
         "  and continues automatically.",
     ))
 
+    section("Quota limits — swap before the quota is finished")
+    command("1,2 startwith 1 setlimitquota", "Set limits, then start.")
+    command("setlimitquota", "The same for all accounts.")
+    command("setlimitquota list", "Print the limits.")
+    command("setlimitquota 1 5 6", "Account 1: 5H 5% and weekly 6%.")
+    command("setlimitquota reset", "Put all limits back to 0%.")
+    lines.extend((
+        "  A limit is the part of the quota that stays unused. With 5H 5% and",
+        "  weekly 6%, account 1 works until only 5% of its 5-hour quota or 6% of",
+        "  its weekly quota is left. Then another account goes on by itself.",
+        "  0% is normal: the account is used until its quota is finished.",
+        "  Limits also count in windows that are open, but not with manual or fix.",
+    ))
+
     section("Resume a conversation")
     command("resume", "Choose a conversation in this folder.")
     command("resume ID", "Open a conversation by its saved ID.")
