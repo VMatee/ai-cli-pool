@@ -18,8 +18,9 @@ Both work the same way and use the same words, on Linux and on Windows.
 
 The default installation and automatic updates follow **stable** (`main`). The first stable
 release is [v1.0.0](https://github.com/VMatee/ai-cli-pool/tree/v1.0.0). The manual lock and
-`version` commands start with **1.0.1**, [quota limits](#quota-limits) with **1.0.2**. To try a
-version before it is stable, see [Development builds](#development-builds).
+`version` commands start with **1.0.1**, [quota limits](#quota-limits) with **1.0.2** and
+[Codex login checks](codexfullpool/README.md#login-check-at-startup) with **1.0.3**.
+To try a version before it is stable, see [Development builds](#development-builds).
 
 **Linux.** In a terminal, as your normal user (without sudo):
 
@@ -83,7 +84,11 @@ The two tools keep separate lists. Close that tool's pool windows before saving 
 
 ## 4. Start
 
-In your project folder, type `claudefullpool` or `codexfullpool`. That's all.
+In your project folder, type `claudefullpool` or `codexfullpool`.
+
+If Codex rejects a saved login, `codexfullpool` shows the account before opening the chat.
+Press **r** to log in again, **l** to review and confirm logout, or **Enter** to quit.
+When another selected account is available, **s** skips the rejected account for this session.
 
 ## All commands
 
@@ -338,7 +343,7 @@ it is updated from GitHub. So a half-finished change here can't break the window
 1. Work on `develop`. Keep `main` stable so existing installations can follow it safely.
 2. Set the release number in `common/VERSION`. Run the tests in throwaway homes.
    - `python3 tests/security.py` checks lock setup, recovery, cooldown and reset safety.
-   - `python3 tests/codex_startup.py` checks account changes during Codex conversation startup.
+   - `python3 tests/codex_startup.py` checks Codex login errors and account changes during startup.
    - `claudefullpool/tests/run-tests.sh` checks the Linux launcher, updates and installation.
    - `tests/run.sh` exercises both tools with the real programs and local stand-ins for the servers.
    - `windows/tests/run.sh` exercises the Windows code on Linux. Push to `windows-test` for
@@ -364,8 +369,8 @@ git push --atomic origin main refs/tags/v1.0.1
   only when all tests pass, and never with `--force`.
 - Both tools have the same commands and use the same words. A new feature belongs in both, and in both
   the Linux and the Windows version.
-- Everything goes on by itself. Only `manual` asks, a start when there is a new version, and the end of
-  `claudefullpool` when a command still runs.
+- Normal starts and switches are automatic. Prompts cover updates, rejected Codex logins,
+  `manual` switches and commands still running when `claudefullpool` exits.
 - Only subscription logins: never an API key, never paid extra usage.
 - This repository is public. Never commit logins, `accounts.conf`, `pool.conf`, `state/` or anything private.
 - The title of a commit is shown to every user at the update, so write it for them.

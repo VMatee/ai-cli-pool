@@ -304,7 +304,16 @@ def check(generation):
 async def supervised(generation, session):
     """Cancel through the existing client and app-server cleanup, including during quota standby."""
     import asyncio
-    task = asyncio.create_task(session)
+
+    async def run():
+        try:
+            return await session
+        except SystemExit as stop:
+            # Let the launcher exit after asyncio.run. A SystemExit in a child
+            # task would abort the event loop and print an unhandled traceback.
+            return stop.code
+
+    task = asyncio.create_task(run())
     try:
         while not task.done():
             if stopped(generation):

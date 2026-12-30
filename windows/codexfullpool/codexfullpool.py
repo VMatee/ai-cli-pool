@@ -20,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple, Optional
@@ -31,6 +31,7 @@ import pool_security  # noqa: E402
 if __name__ == "__main__":
     GENERATION = pool_security.guard(sys.argv[1:], windows=True)
 import accounts  # noqa: E402
+import codex_accounts  # noqa: E402
 import quota_limits  # noqa: E402
 sys.path[:0] = [str(HERE.parent / "common"), str(HERE / "vendor" / "websockets-15.0.1-py3-none-any.whl")]
 import update  # noqa: E402
@@ -304,14 +305,18 @@ def parse_quota(usage, limit=(0, 0)):
                  "" if used_up else ", ".join(f"{name} {100 - round(w['usedPercent'])}% left" for name, w in low.items()))
 
 
-async def read_quota(n, limit=(0, 0)):
-    async with ask_codex(home_of(n)) as rpc:
-        return parse_quota(await rpc.call("account/rateLimits/read", {"supportsLunaReserve": False}), limit)
+async def read_quota(n, limit=(0, 0), *, check_login=False):
+    async with AsyncExitStack() as stack:
+        if check_login:
+            await stack.enter_async_context(only_one_renewal(n))
+        rpc = await stack.enter_async_context(ask_codex(home_of(n), *FILE_STORE))
+        return parse_quota(await codex_accounts.usage(rpc, check_login), limit)
 
 
-async def read_quotas(numbers, limits=no_limit):
+async def read_quotas(numbers, limits=no_limit, *, check_login=False):
     """{account: Quota, or the error}"""
-    results = await asyncio.gather(*(asyncio.wait_for(read_quota(n, limits(n)), 40) for n in numbers), return_exceptions=True)
+    reads = (asyncio.wait_for(read_quota(n, limits(n), check_login=check_login), 40) for n in numbers)
+    results = await asyncio.gather(*reads, return_exceptions=True)
     for result in results:
         if isinstance(result, BaseException) and not isinstance(result, Exception):
             raise result
@@ -1112,12 +1117,44 @@ class Options(NamedTuple):
     fixed: bool                     # "fix" also disables switching before the real limit
 
 
+async def startup_quotas(allowed, options):
+    """Remove rejected accounts before considering startwith, fix or a quota outage."""
+    limits = no_limit if options.manual or options.fixed else limit_of
+    interactive = win.can_ask() and sys.stdout.isatty()
+    while True:
+        quotas = await read_quotas(allowed, limits, check_login=True)
+        rejected = {n: q for n, q in quotas.items() if isinstance(q, codex_accounts.LoginRejected)}
+        have_alternative = len(quotas) > len(rejected)
+        for n, problem in rejected.items():
+            pool_security.check(GENERATION)
+            can_skip = have_alternative and not (options.fixed and options.start_account == n)
+            choice = codex_accounts.recovery(n, read_login(n), problem, can_skip, interactive, info)
+            pool_security.check(GENERATION)
+            if choice == "quit":
+                raise SystemExit(1)
+            if choice == "logout":
+                raise codex_accounts.LogoutRequested(n)
+            if choice == "login":
+                with ORDER.editing():
+                    cmd_login(n, [], launching=True)
+                pool_security.check(GENERATION)
+                allowed[:] = usable_logins(allowed)
+                if not allowed or options.fixed and options.start_account not in allowed:
+                    die("Check the account numbers with: codexfullpool accounts list")
+                break  # Recheck the replacement login and the quotas before starting.
+            info(f"Skipping {acct(n)} for this session.")
+            allowed.remove(n)
+            del quotas[n]
+        else:
+            return quotas
+
+
 async def account_to_start(allowed, options):
     """Pick the account. When all of them are used up, stand by until one resets."""
     first = True
     while True:
-        quotas = await read_quotas(allowed, no_limit if options.manual or options.fixed else limit_of)
-        if first and options.start_account:
+        quotas = await startup_quotas(allowed, options)
+        if first and options.start_account in quotas:
             n = options.start_account
             quota = quotas[n]
             if not isinstance(quota, Quota) or not quota.free_at:
@@ -1131,7 +1168,7 @@ async def account_to_start(allowed, options):
         best, soonest = best_account(quotas)
         for n, problem in quotas.items() if first else ():
             if not isinstance(problem, Quota):
-                info(f"{YEL}{acct(n)}: could not read its quota. If this stays, log it in again: codexfullpool login {n}{N}")
+                info(f"{YEL}{acct(n)}: could not read its quota. If this continues, run codexfullpool doctor.{N}")
         if best is not None:
             return best, quotas[best]
         if soonest is None:
@@ -1234,7 +1271,7 @@ async def cmd_status():
     numbers = listed_accounts()
     logins = {n: read_login(n) for n in numbers}
     usable = usable_logins(numbers, tell=False)
-    quotas = await read_quotas([n for n in numbers if logins[n]], limit_of)
+    quotas = await read_quotas([n for n in numbers if logins[n]], limit_of, check_login=True)
     best, _ = best_account({n: q for n, q in quotas.items() if n in usable})
     say(f"{B}Codex account pool{N}  {D}{datetime.now():%a %H:%M}{N}\n")
     say(f"  {D}{'ACCOUNT':<9} {'5H LEFT':<8} {'5H RESETS':<10} {'WEEK USED':<10} STATUS{N}")
@@ -1243,8 +1280,10 @@ async def cmd_status():
         cells = ["-", "-", "-"]
         if not logins[n]:
             status = f"{RED}not logged in{N} — codexfullpool login {n}"
+        elif isinstance(quota, codex_accounts.LoginRejected):
+            status = f"{RED}{quota}{N} — codexfullpool login {n}"
         elif not isinstance(quota, Quota):
-            status = f"{RED}could not read the quota{N} — if this stays, run: codexfullpool login {n}"
+            status = f"{RED}could not read the quota{N} — codexfullpool doctor"
         else:
             cells = [f"{quota.left}%", clock(quota.reset) if quota.reset else "-",
                      f"{quota.week_used}%" if quota.week_used is not None else "-"]
@@ -1320,7 +1359,7 @@ def cmd_accounts(args):
         return accounts.manage("codexfullpool", args, ORDER, account_rows(), live_runs, logout)
 
 
-def cmd_login(n, args):
+def cmd_login(n, args, *, launching=False):
     if not CODEX:
         die(f"Codex is not installed. Install everything with:\n  {INSTALL}")
     codex_home = home_of(n)
@@ -1352,10 +1391,14 @@ def cmd_login(n, args):
             info(f"{YEL}{acct(other)} has the same login, so the two share one quota. "
                  f"Log in with another ChatGPT account: codexfullpool login {n}{N}")
             return 0
+    if launching:
+        return 0  # Startup checks the login and quota in its own event loop.
     try:
-        quota = asyncio.run(asyncio.wait_for(read_quota(n), 40))
+        quota = asyncio.run(asyncio.wait_for(read_quota(n, check_login=True), 40))
         text = f"used up until {clock(quota.free_at)}" if quota.free_at else f"5h left {quota.left}%"
         info(f"{GRN}{acct(n)} is ready{N} — {text}. Start with: {B}codexfullpool{N}")
+    except codex_accounts.LoginRejected as error:
+        die(f"{acct(n)}: {error}. Try again: codexfullpool login {n}")
     except Exception as error:
         info(f"{YEL}The login is saved, but the quota could not be read yet: {error}{N}")
     return 0
@@ -1402,12 +1445,15 @@ async def cmd_doctor():
         check(False, f"yolo mode could not be checked: {error}")
     numbers = listed_accounts()
     usable = usable_logins(numbers, tell=False)
-    quotas = await read_quotas([n for n in numbers if read_login(n)])
+    quotas = await read_quotas([n for n in numbers if read_login(n)], check_login=True)
     for n in numbers:
         login, quota = read_login(n), quotas.get(n)
         say(f"\n{B}{acct(n)}{N}  {pretty(home_of(n))}")
         if not login:
             check(False, "not logged in", f"run: codexfullpool login {n}")
+            continue
+        if isinstance(quota, codex_accounts.LoginRejected):
+            check(False, str(quota), f"run: codexfullpool login {n}")
             continue
         check(True, f"logged in as {login.email or '?'} ({login.plan} plan), no API key")
         if n not in usable:
@@ -1551,10 +1597,14 @@ def main(args):
             action = rest.pop(0)[2:]
         else:
             action = "id"
-    with ORDER.in_use("codexfullpool"):
-        if limits_menu and not quota_limits.command("codexfullpool", [], ORDER, account_rows(), list(map(acct, only or [])), starts=True):
-            return 0
-        return asyncio.run(pool_security.supervised(GENERATION, start(options, action, rest)))
+    try:
+        with ORDER.in_use("codexfullpool"):
+            if limits_menu and not quota_limits.command("codexfullpool", [], ORDER, account_rows(), list(map(acct, only or [])), starts=True):
+                return 0
+            return asyncio.run(pool_security.supervised(GENERATION, start(options, action, rest)))
+    except codex_accounts.LogoutRequested as request:
+        pool_security.check(GENERATION)
+        return cmd_accounts(["logout", str(request.args[0])])
 
 
 if __name__ == "__main__":

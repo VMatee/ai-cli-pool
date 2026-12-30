@@ -2,6 +2,25 @@
 
 Install, login and all commands: see the [first page](../README.md). This page has the details.
 
+## Login check at startup
+
+Since 1.0.3, `codexfullpool` asks Codex to check the selected ChatGPT logins before opening a
+new or resumed chat. Codex can renew an expired login automatically. If it rejects the login,
+for example with a workspace routing error (401 Unauthorized), the terminal shows the account
+number and email.
+
+- **r** opens the usual sign-in flow for that account. The pool checks the new login and continues
+  your original command, including any first message or conversation you selected.
+- **l** opens the normal logout confirmation. Check the email and type **y** to confirm.
+  The command ends after logout because account numbers can change. Review the new list before starting again.
+- **s** skips the rejected account for this session when another selected account is available.
+  `fix 2` requires account 2, so you cannot skip it.
+- **Enter** or **q** quits without changing the login.
+
+Without an interactive terminal, the pool prints the commands to repair the login and skips the
+rejected account when possible. It stops if no selected account remains or the fixed account failed.
+A temporary quota outage alone does not trigger a login prompt.
+
 ## Switching
 
 | | Automatic | `startwith 4` | `manual` | `fix 1` |
@@ -102,7 +121,8 @@ Use `codexfullpool version` to check the installed [channel](../README.md#develo
 |---|---|
 | Anything | `codexfullpool doctor` shows the problem and the command that repairs it |
 | It did not switch | `codexfullpool log 50` shows what happened |
-| "logged out" or "could not read the quota" | `codexfullpool login 1` |
+| Login rejected for account 2 | `codexfullpool login 2` or `codexfullpool logout 2` |
+| "could not read the quota" | Retry later or run `codexfullpool doctor` |
 
 ## How it works
 

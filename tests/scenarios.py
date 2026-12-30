@@ -665,6 +665,63 @@ def accounts(pc):
     order(2, 3, 1)
 
 
+@scenario(only="codex")
+def startup_login_again(pc):
+    pc.pretend_browser()
+    pc.env["FAKE_LOGIN"] = "3"
+    pc.break_login(2)
+    pc.quota(3, used=33)
+    window = pc.window("2", "first message")
+    pc.check("asks about the rejected login before opening Codex", window.see("[r] Log in again")
+             and "user2@example.com" in window.shown() and not pc.starts_on(2, window))
+    window.type("r")
+    pc.check("rechecks account 2 and keeps the original message", window.see("ANSWER-FROM-acct-3")
+             and pc.starts_on(2, window) and "first message" in pc.last_request())
+    pc.check("the other profile is untouched", "user1@example.com" in pc.run("accounts", "list"))
+
+
+@scenario(only="codex")
+def startup_logout(pc):
+    pc.run("move", "1", "down")
+    pc.break_login(1)
+    for confirm in (False, True):
+        window = pc.window("2")
+        pc.check("offers logout for the moved profile", window.see("[l] Log out") and "acct2" in window.shown())
+        window.type("l")
+        pc.check("warns before signing out plain Codex", window.see("Log out this account?")
+                 and "also signs out plain codex" in window.shown())
+        if confirm:
+            window.type("y")
+        else:
+            window.key("enter")
+        pc.check("stops without starting on a different account", window.ended() and "START " not in pc.log())
+        listing = pc.run("accounts", "list")
+        pc.check("only y removes the login", ("user1@example.com" in listing) != confirm
+                 and "user2@example.com" in listing and ("acct2" in listing) != confirm, listing)
+
+
+@scenario(only="codex")
+def startup_skip(pc):
+    pc.break_login(1)
+    window = pc.window("startwith", "1")
+    pc.check("a rejected preference can be skipped", window.see("[s] Skip this time"))
+    window.type("s")
+    pc.check("starts with a usable account", window.see(*pc.ready) and pc.starts_on(2, window))
+    pc.leave(window)
+    said = pc.run("fix", "1")
+    pc.check("fix without a terminal stops with both repair commands", "codexfullpool login 1" in said
+             and "codexfullpool logout 1" in said and "Starting" not in said and "Traceback" not in said, said)
+    pc.check("skipping preserves the login", "user1@example.com" in pc.run("accounts", "list"))
+
+
+@scenario(only="codex")
+def startup_quota_outage(pc):
+    pc.quota(1, down=True)
+    window = pc.open("1")
+    pc.check("a quota outage alone keeps the login", pc.starts_on(1, window) and "Log in again" not in window.printed())
+    pc.check("healthy logins are not forcibly refreshed", not pc.requests(1, "renewal"))
+
+
 @scenario()
 def login_refused(pc):
     window = pc.open()

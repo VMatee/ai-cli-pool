@@ -87,6 +87,11 @@ def help_text(tool, *, color=False, windows=False, settings=None):
     command("logout 2", "Confirm signing out account 2.")
     command("logout 2 --yes", "Sign out 2 without confirmation.")
     lines.append("  Moving or signing out can change account numbers. Check accounts list.")
+    if not claude:
+        lines.extend((
+            "  If Codex rejects a login at startup, press r to log in again, l to",
+            "  confirm logout, s to skip it when possible, or Enter to quit.",
+        ))
 
     section("While running — use a second terminal")
     command("status", "Show quotas and running session IDs.")

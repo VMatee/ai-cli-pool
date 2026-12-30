@@ -1,4 +1,4 @@
-"""Exercise both orders of a Codex conversation start and an account switch, offline."""
+"""Offline Codex login checks and account switching during conversation startup."""
 import asyncio
 import json
 import os
@@ -12,6 +12,40 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str((ROOT / "windows" if os.name == "nt" else ROOT) / "codexfullpool"))
 with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, HOME=home, USERPROFILE=home):
     import codexfullpool as pool
+
+
+class LoginChecks(unittest.IsolatedAsyncioTestCase):
+    async def test_workspace_refused_before_quota(self):
+        failure = RuntimeError("account/read failed: workspace routing discovery unauthorized (401) (code -32603)")
+        rpc = Mock(call=AsyncMock(side_effect=failure))
+        with self.assertRaisesRegex(pool.codex_accounts.LoginRejected, "401 Unauthorized"):
+            await pool.codex_accounts.usage(rpc, True)
+        rpc.call.assert_awaited_once_with("account/read", {"refreshToken": False})
+
+    async def test_quota_can_also_reject_login(self):
+        account = {"account": {"type": "chatgpt"}}
+        failure = RuntimeError("account/rateLimits/read: failed: 401 Unauthorized; body=private details")
+        rpc = Mock(call=AsyncMock(side_effect=[account, failure]))
+        with self.assertRaises(pool.codex_accounts.LoginRejected) as caught:
+            await pool.codex_accounts.usage(rpc, True)
+        self.assertNotIn("private details", str(caught.exception))
+
+    async def test_no_chatgpt_login(self):
+        for account in (None, {"type": "apiKey"}):
+            rpc = Mock(call=AsyncMock(return_value={"account": account}))
+            with self.assertRaises(pool.codex_accounts.LoginRejected):
+                await pool.codex_accounts.usage(rpc, True)
+
+    async def test_unrelated_error_is_not_a_login_rejection(self):
+        for error in ("connection refused", "failed: 500; body=401 Unauthorized", "429 Too Many Requests"):
+            rpc = Mock(call=AsyncMock(side_effect=RuntimeError(error)))
+            with self.assertRaises(RuntimeError):
+                await pool.codex_accounts.usage(rpc, True)
+
+    def test_cancel_without_account_changes(self):
+        for reply in ("", "q", EOFError()):
+            with patch("builtins.input", side_effect=[reply]):
+                self.assertEqual(pool.codex_accounts.recovery(2, None, "rejected", True, True, Mock()), "quit")
 
 
 class Channel:
