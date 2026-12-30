@@ -443,10 +443,12 @@ def reset_in(text):
         if (found := re.search(r"resets in (?:(\d+) ?h[a-z]*)? ?(?:(\d+) ?m[a-z]*)?", text, re.I)) and (found[1] or found[2]):
             return int(now.timestamp()) + int(found[1] or 0) * 3600 + int(found[2] or 0) * 60
         time_of_day = r"(\d{1,2})(?::(\d\d))? ?([ap]m)"
-        if found := re.search(r"resets(?: at| on)? ([a-z]{3,9}) (\d{1,2}),?(?: at)? " + time_of_day, text, re.I):
-            month = MONTHS.index(found[1][:3].lower()) + 1          # a weekly limit: the date is there too, but not the year
-            when = datetime(now.year, month, int(found[2]), hour(found[3], found[5]), int(found[4] or 0))
-            return int((when if when > now - timedelta(minutes=2) else when.replace(year=now.year + 1)).timestamp())
+        if found := re.search(r"resets(?: at| on)? ([a-z]{3,9}) (\d{1,2}),?(?: (\d{4}),?)?(?: at)? " + time_of_day, text, re.I):
+            month = MONTHS.index(found[1][:3].lower()) + 1
+            when = datetime(int(found[3] or now.year), month, int(found[2]), hour(found[4], found[6]), int(found[5] or 0))
+            if not found[3] and when <= now - timedelta(minutes=2):
+                when = when.replace(year=now.year + 1)
+            return int(when.timestamp())
         if found := re.search(r"resets(?: at)? " + time_of_day + "?", text, re.I):
             when = now.replace(hour=hour(found[1], found[3]), minute=int(found[2] or 0), second=0, microsecond=0)
             # "6:40pm" at 18:40:20 means now, not tomorrow

@@ -171,6 +171,8 @@ check("resets in 45 minutes", abs(pool.reset_in("resets in 45 minutes") - time.t
 eq("|1764412800", pool.reset_in("Claude AI usage limit reached|1764412800"), 1764412800)
 eq("nothing about it", pool.reset_in("something else"), None)
 eq("a time that does not exist", pool.reset_in("resets Feb 31, 11pm"), None)
+eq("a weekly reset across New Year", pool.reset_in("weekly limit · resets Jan 2, 2027, 5:17pm (UTC)"),
+   int(datetime(2027, 1, 2, 17, 17).timestamp()))
 for days in 3, -2:                              # -2: the message has no year, so a day that is over means next year
     day = at + timedelta(days=days)
     month = pool.MONTHS[day.month - 1].capitalize()

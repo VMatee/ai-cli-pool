@@ -179,6 +179,8 @@ for days in 3 -2; do                          # -2: the message has no year, so 
     | CLAUDE_CONFIG_DIR="$A2" "$POOL/hooks/stop-failure.sh"
   eq "a weekly limit: the date in the message counts ($days days)" "$(cut -d' ' -f1 "$STATE/limited/acct2")" "$(LC_ALL=C date -d "$day $year 11pm" +%s)"
 done
+eq "a weekly reset across New Year" "$( . "$POOL/lib/common.sh"; parse_reset_text "weekly limit · resets Jan 2, 2027, 5:17pm (UTC)")" \
+   "$(date -d '2027-01-02 17:17' +%s)"
 reset_world; r5=$(( $(date +%s) + 25 )); usage acct1 100 25
 printf '{"error":"rate_limit","session_id":"s","last_assistant_message":"You have hit your limit · resets %s"}' "$(LC_ALL=C date -d "@$r5" +%-I:%M%P)" | "$POOL/hooks/stop-failure.sh"
 eq "a reset within this minute is not taken for tomorrow; the exact second counts" "$(cut -d' ' -f1 "$STATE/limited/acct1")" "$r5"
